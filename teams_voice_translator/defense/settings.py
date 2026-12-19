@@ -25,6 +25,7 @@ ASR_DEFAULTS_VERSION = 2
 RECOMMENDED_TTS_MODEL = "qwen-audio-3.0-tts-plus"
 
 DEFENSE_DEFAULTS: dict[str, Any] = {
+    "desk_theme": "dark",
     "speech_mode": "natural",
     "tts_model": RECOMMENDED_TTS_MODEL,
     "tts_voice_id": "",

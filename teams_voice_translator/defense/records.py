@@ -15,6 +15,12 @@ def new_meeting_folder(base_dir: Path, started_at: float | None = None) -> Path:
     """每次会议一个文件夹：答辩_YYYYMMDD_HHMMSS，内含 录音/ 与 字幕/ 两个子目录。"""
     stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(started_at or time.time()))
     folder = Path(base_dir) / f"答辩_{stamp}"
+    try:
+        folder.mkdir(parents=True)
+    except FileExistsError:
+        from uuid import uuid4
+        folder = folder.with_name(folder.name + "_" + uuid4().hex[:8])
+        folder.mkdir()
     (folder / AUDIO_DIR).mkdir(parents=True, exist_ok=True)
     (folder / SUBTITLE_DIR).mkdir(parents=True, exist_ok=True)
     return folder

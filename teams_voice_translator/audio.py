@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 
+import os
 import audioop
 import io
 import queue
@@ -395,7 +396,7 @@ class DirectAudioBridge:
     def __init__(self) -> None:
         self.capture: MicrophoneCapture | None = None
         self.player: MultiOutputPlayer | None = None
-        self.audio_queue: queue.Queue[bytes | None] = queue.Queue(maxsize=24)
+        self.audio_queue: queue.Queue[tuple[float, bytes]] = queue.Queue(maxsize=24)
         self.thread: threading.Thread | None = None
         self.running = threading.Event()
 
@@ -637,6 +638,7 @@ class SystemAudioCapture:
         self.stream = None
         self.running = threading.Event()
         self.device: LoopbackDevice | None = None
+        self.expected_name = ""
 
     def start(
         self,
@@ -657,6 +659,13 @@ class SystemAudioCapture:
                 raw = self.backend.get_default_wasapi_loopback()
             else:
                 raw = self.backend.get_device_info_by_index(int(device_index))
+            # An unplug/replug can reuse the old index for a microphone or our
+            # program output. Never label either of those as committee audio.
+            if not raw.get("isLoopbackDevice", "[loopback]" in str(raw["name"]).lower()) or is_program_output_loopback(str(raw["name"])):
+                raise RuntimeError("设备编号已变化，请重新选择评委耳机回环")
+            expected = self.expected_name.casefold().replace("[loopback]", "").strip()
+            if expected and str(raw["name"]).casefold().replace("[loopback]", "").strip() != expected:
+                raise RuntimeError("所选评委耳机已断开，请确认会议扬声器并重新选择回环")
             self.device = LoopbackDevice(
                 index=int(raw["index"]),
                 name=str(raw["name"]),
@@ -718,7 +727,7 @@ class PcmWaveSink:
     """Non-blocking mono PCM16 WAV writer for real-time audio taps."""
 
     def __init__(self) -> None:
-        self.audio_queue: queue.Queue[bytes | None] = queue.Queue(maxsize=256)
+        self.audio_queue: queue.Queue[tuple[float, bytes]] = queue.Queue(maxsize=256)
         self.thread: threading.Thread | None = None
         self.path: Path | None = None
         self.running = threading.Event()
@@ -727,6 +736,12 @@ class PcmWaveSink:
         self.frames_written = 0
         self.sample_rate = 16000
         self.last_audio_at = 0.0
+        self.last_write_at = self.last_signal_at = self.started_at = 0.0
+        self.level = self.signal_frames = self.gap_frames = 0
+        self.part_seconds = 0
+        self.parts = []
+        self.align_clock = False
+        self._gate = threading.Lock()
 
     def start(self, path: Path, sample_rate: int) -> None:
         if self.thread is not None and self.thread.is_alive():
@@ -734,68 +749,126 @@ class PcmWaveSink:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self.audio_queue = queue.Queue(maxsize=256)
-        # Never truncate an earlier paid-for/irreplaceable recording.
-        raw_file = path.open("xb")
-        wav_file = wave.open(raw_file, "wb")
-        wav_file.setnchannels(1)
-        wav_file.setsampwidth(2)
-        wav_file.setframerate(sample_rate)
+        self.parts = []
         self.sample_rate = sample_rate
         self.error = ""
-        self.frames_written = 0
-        self.last_audio_at = 0.0
+        self.frames_written = self.signal_frames = self.gap_frames = self.level = 0
+        self.last_audio_at = self.last_signal_at = self.last_write_at = 0.0
+        self.started_at = time.monotonic()
         self._stop_requested.clear()
+        capacity = int(self.part_seconds * sample_rate) or 2**30
+
+        def open_part():
+            part = path if not self.parts else path.with_name(f"{path.stem}_p{len(self.parts)+1:04d}.wav")
+            raw = part.open("xb")
+            try:
+                out = wave.open(raw, "wb")
+                out.setnchannels(1)
+                out.setsampwidth(2)
+                out.setframerate(sample_rate)
+                self.parts.append(part)
+                return raw, out
+            except Exception:
+                raw.close()
+                raise
+
+        raw_file, wav_file = open_part()
         self.running.set()
 
-        def writer() -> None:
+        def finish():
             try:
-                last_flush = 0.0
-                # On stop, drain the entire queue instead of discarding a block
-                # to make space for a sentinel.
+                wav_file.close()
+                raw_file.flush()
+                if isinstance(raw_file.fileno(), int):
+                    os.fsync(raw_file.fileno())
+            finally:
+                raw_file.close()
+
+        def writer() -> None:
+            nonlocal raw_file, wav_file
+            used = 0
+            last_flush = last_sync = 0.0
+
+            def flush_pending(now):
+                nonlocal last_flush, last_sync
+                if self.last_write_at > last_flush and now - last_flush >= 1:
+                    wav_file.writeframes(b"")
+                    raw_file.flush()
+                    last_flush = now
+                if last_flush > last_sync and now - last_sync >= 5 and isinstance(raw_file.fileno(), int):
+                    os.fsync(raw_file.fileno())
+                    last_sync = now
+
+            def append(data, gap=False):
+                nonlocal used, last_flush, raw_file, wav_file
+                while data:
+                    if used == capacity:
+                        finish()
+                        raw_file, wav_file = open_part()
+                        used = 0
+                        last_flush = 0.0
+                    block, data = data[:2*(capacity-used)], data[2*(capacity-used):]
+                    wav_file.writeframesraw(block)
+                    frames = len(block) // 2
+                    used += frames
+                    self.frames_written += frames
+                    now = time.monotonic()
+                    self.last_write_at = now
+                    if gap:
+                        self.gap_frames += frames
+                    else:
+                        self.level = audioop.rms(block, 2)
+                        if self.level >= 12:
+                            self.last_signal_at = now
+                            self.signal_frames += frames
+                    flush_pending(now)
+
+            try:
                 while not self._stop_requested.is_set() or not self.audio_queue.empty():
                     try:
-                        chunk = self.audio_queue.get(timeout=0.2)
+                        arrived, chunk = self.audio_queue.get(timeout=0.1)
                     except queue.Empty:
+                        flush_pending(time.monotonic())
                         continue
-                    if not chunk:
-                        continue
-                    wav_file.writeframesraw(chunk)
-                    self.frames_written += len(chunk) // 2
-                    if time.monotonic() - last_flush >= 1.0:
-                        # writeframes patches the WAV header using the public API.
-                        # An open recording remains playable up to the last flush.
-                        wav_file.writeframes(b"")
-                        raw_file.flush()
-                        last_flush = time.monotonic()
+                    # WASAPI can deliver no blocks while the endpoint is idle.
+                    # Pad elapsed gaps on resume, never count padding as signal.
+                    if self.align_clock:
+                        missing = int((arrived-self.started_at)*sample_rate) - self.frames_written - len(chunk)//2
+                        if missing > sample_rate * 0.5:
+                            while missing > 0:
+                                size = min(missing, sample_rate)
+                                append(bytes(2*size), True)
+                                missing -= size
+                    append(chunk)
             except Exception as exc:
                 self.error = f"录音写入失败：{exc}"
             finally:
                 try:
-                    wav_file.close()
+                    if raw_file.closed is not True:
+                        finish()
                 except Exception as exc:
                     self.error = self.error or f"录音保存失败：{exc}"
                 finally:
-                    try:
-                        raw_file.close()
-                    except Exception as exc:
-                        self.error = self.error or f"录音文件关闭失败：{exc}"
-                    finally:
-                        self.running.clear()
+                    self.running.clear()
 
         self.thread = threading.Thread(target=writer, name="pcm-wave-sink", daemon=True)
         self.thread.start()
 
     def write(self, pcm: bytes) -> None:
-        if not self.running.is_set() or self._stop_requested.is_set():
+        if not pcm:
             return
-        self.last_audio_at = time.monotonic()
-        try:
-            self.audio_queue.put_nowait(pcm)
-        except queue.Full:
-            self.error = "录音写入过慢，部分音频未保存，请检查磁盘"
+        with self._gate:
+            if not self.running.is_set() or self._stop_requested.is_set():
+                return
+            self.last_audio_at = time.monotonic()
+            try:
+                self.audio_queue.put_nowait((self.last_audio_at, pcm))
+            except queue.Full:
+                self.error = "录音写入过慢，部分音频未保存，请检查磁盘"
 
     def stop(self) -> Path | None:
-        self._stop_requested.set()
+        with self._gate:
+            self._stop_requested.set()
         if self.thread is not None:
             self.thread.join(timeout=5.0)
             if self.thread.is_alive():
@@ -838,6 +911,9 @@ class DualTrackRecorder:
         self.microphone = WavRecorder()
         self.system_capture = SystemAudioCapture()
         self.system_sink = PcmWaveSink()
+        self.microphone.part_seconds = self.system_sink.part_seconds = 300
+        self.system_sink.align_clock = self.microphone.align_clock = True
+        self.startup_warning = ""
         self.running = threading.Event()
         self.paths: dict[str, Path] = {}
 
@@ -857,23 +933,37 @@ class DualTrackRecorder:
             "system": directory / f"teacher_system_{stamp}.wav",
             "mixed": directory / f"meeting_mixed_{stamp}.wav",
         }
+        self.startup_warning = ""
+        self.started_at = time.monotonic()
         try:
             self.microphone.start(microphone_device, self.paths["microphone"], sample_rate)
+            self.started_at = self.microphone.started_at
+        except Exception as exc:
+            self.startup_warning = f"麦克风启动失败：{exc}"
+        try:
             self.system_sink.start(self.paths["system"], sample_rate)
+            self.system_sink.started_at = self.started_at
             self.system_capture.start(
                 loopback_device,
                 self.system_sink.write,
                 target_rate=sample_rate,
                 block_ms=100,
             )
-            self.running.set()
-            return dict(self.paths)
-        except Exception:
-            try:
-                self.stop(create_mix=False)
-            except Exception:
-                pass
-            raise
+        except Exception as exc:
+            message = f"评委回环启动失败：{exc}"
+            for resource in (self.system_capture, self.system_sink):
+                try:
+                    resource.stop()
+                except Exception as cleanup:
+                    message += f"；{cleanup}"
+            if self.startup_warning:
+                raise RuntimeError(f"{self.startup_warning}；{message}") from exc
+            self.startup_warning = f"仅录麦克风 · {message}"
+        else:
+            if self.startup_warning:
+                self.startup_warning = "仅录评委 · " + self.startup_warning
+        self.running.set()
+        return dict(self.paths)
 
     def stop(self, *, create_mix: bool = True) -> dict[str, Path]:
         errors = []
@@ -886,8 +976,19 @@ class DualTrackRecorder:
         microphone_path = self.microphone.path
         system_path = self.system_sink.path
         self.running.clear()
-        if not errors and create_mix and microphone_path and system_path and microphone_path.exists() and system_path.exists():
-            mix_mono_wav(microphone_path, system_path, self.paths["mixed"])
+        if not self.startup_warning and not errors and create_mix and microphone_path and system_path and microphone_path.exists() and system_path.exists():
+            from itertools import zip_longest
+            for index, (mic, teacher) in enumerate(zip_longest(self.microphone.parts, self.system_sink.parts)):
+                target = self.paths["mixed"]
+                if index:
+                    target = target.with_name(f"{target.stem}_p{index+1:04d}.wav")
+                if target.exists():
+                    continue
+                if mic and teacher:
+                    mix_mono_wav(mic, teacher, target)
+                else:
+                    import shutil
+                    shutil.copyfile(mic or teacher, target)
         if errors:
             raise RuntimeError("；".join(errors))
         return dict(self.paths)

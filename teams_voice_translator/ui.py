@@ -3678,7 +3678,10 @@ class MainWindow(QMainWindow):
             return
         elapsed = int(time.monotonic() - self.recording_started_at)
         minutes, seconds = divmod(elapsed, 60)
-        self.record_button.setText(f"■ 停止录音  {minutes:02d}:{seconds:02d}")
+        warning = self.recorder.startup_warning or self.recorder.system_sink.error or self.recorder.microphone.error
+        if warning:
+            self._set_status(warning)
+        self.record_button.setText(f"■ 停止录音  {minutes:02d}:{seconds:02d}" + (" · 请检查音轨" if warning else ""))
 
     def stop_recording(self) -> None:
         if not self.recorder.running.is_set() and self.recording_started_at is None:
@@ -3691,7 +3694,7 @@ class MainWindow(QMainWindow):
         self.record_button.style().unpolish(self.record_button)
         self.record_button.style().polish(self.record_button)
         if paths:
-            self._set_status("三轨录音已保存：麦克风 / 老师系统声 / 混合会议")
+            self._set_status(self.recorder.startup_warning or "三轨录音已保存：麦克风 / 老师系统声 / 混合会议")
 
     def refresh_audio_devices(self) -> None:
         saved_input = self.input_device.currentData() if hasattr(self, "input_device") else None

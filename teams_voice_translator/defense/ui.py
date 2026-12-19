@@ -92,7 +92,8 @@ from .quick_phrases import (CATEGORIES as PHRASE_CATEGORIES, CATEGORY_LABELS as 
                             QuickPhrase, QuickPhraseStore, default_phrases, next_phrase_id)
 from .quick_phrases import (PhraseRecordings, RECORD_RATE, build_suggest_messages, clean_recording,
                             parse_suggestions)
-from . import scene_modes
+from . import scene_modes, desk
+from .theme import apply_theme, style as desk_style, colors, LIGHT
 from . import deps
 from .thesis_context import ThesisStore, excerpt_pairs, extract_thesis_pages, import_thesis, merge_terms
 from .glossary_audit import AUDIT_MODEL, audit_terms
@@ -147,7 +148,7 @@ def apply_default_loopback(settings) -> bool:
     saved = None
     if saved_index is not None or saved_name:
         saved = choose_committee_loopback(devices, saved_index, saved_name)
-    target = next((d for d in devices if d.index == 8), None)
+    target = next((d for d in devices if d.index == 8 and not is_virtual_endpoint(d.name)), None)
     changed = False
     if target is not None and (saved is None or is_virtual_endpoint(saved.name)):
         settings.shared.update({"loopback_device": 8, "loopback_device_name": target.name})
@@ -438,6 +439,11 @@ class DefenseWindow(QMainWindow):
         self.recording_timer.setInterval(1000)
         self.recording_timer.timeout.connect(self._refresh_recording_status)
         self.recording_timer.start()
+        self._health_timer = QTimer(self)
+        self._health_timer.timeout.connect(self._check_health)
+        self._health_timer.start(3000)
+        self._refresh_recording_status()
+        desk.adapt(self)
         self._wire_quick_features()
         self._install_error_hooks()
         # 启动几秒后再开始后台预渲染：先让界面和引擎起来
@@ -450,152 +456,106 @@ class DefenseWindow(QMainWindow):
         self.setWindowTitle(f"留子答辩器 · 实时中英互译 v{__version__}")
         self.setWindowIcon(app_icon())
         self.resize(1380, 860)
-        self.setMinimumSize(1060, 680)
+        self.setMinimumSize(990, 600)
         # 大屏幕：默认铺到可用区域的九成，助答栏跟着变宽，中英对照看得清
         screen = QApplication.primaryScreen()
         if screen is not None:
             area = screen.availableGeometry()
-            width = max(1380, int(area.width() * 0.9))
-            height = max(860, int(area.height() * 0.9))
-            if width <= area.width() and height <= area.height():
-                self.resize(width, height)
-        self._apply_dark_theme()
+            self.resize(min(max(1280,int(area.width()*.9)), area.width()-16),
+                        min(max(810,int(area.height()*.9)), area.height()-46))
+        apply_theme(self.settings.get("desk_theme", "dark"))
 
         root = QWidget()
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
-        layout.setContentsMargins(24, 20, 24, 16)
-        layout.setSpacing(16)
-
-        layout.addWidget(self._build_top_bar())
-
-        captions = QSplitter(Qt.Horizontal)
-        captions.addWidget(self._build_my_panel())
-        captions.addWidget(self._build_committee_panel())
-        captions.addWidget(self._build_qa_panel())
-        # 助答栏占近一半宽：左右两栏中英对照需要空间。splitter 可拖动调整。
-        captions.setSizes([300, 270, 520])
-
-        # 讲稿朗读台放在主界面标签页里，不单开窗口：开场讲 PPT 时要和实时字幕
-        # 并排随时切换，弹窗会挡住后面的内容、也容易被误关。
+        tools = self._build_top_bar()
+        classic = QSplitter(Qt.Horizontal)
+        classic.addWidget(self._build_my_panel())
+        classic.addWidget(self._build_committee_panel())
+        self.split = QSplitter(Qt.Horizontal)
+        self.split.addWidget(self._build_qa_panel())
         self.stage_tabs = QTabWidget()
-        self.stage_tabs.addTab(captions, "实时答辩")
+        self.stage_tabs.addTab(self.split, "实时答辩")
         self.script_panel = ScriptDeskPanel(self.settings, self.engine)
         self.script_panel.on_playback_changed = self._on_script_playback_changed
         self.stage_tabs.addTab(self.script_panel, "讲稿朗读台")
-
-        main_split = QSplitter(Qt.Vertical)
-        main_split.addWidget(self.stage_tabs)
         self.timeline_panel = self._build_timeline()
-        # 底部左边对话记录、右边快捷用语：答不上来时一眼能点到
         self.phrase_panel = QuickPhrasePanel(self.settings, self.engine)
-        bottom = QSplitter(Qt.Horizontal)
-        bottom.addWidget(self.timeline_panel)
-        bottom.addWidget(self.phrase_panel)
-        bottom.setSizes([520, 700])
-        main_split.addWidget(bottom)
-        # 答辩现场最常看的是上面三栏（尤其助答的英文回答框），底部可以拖大
-        main_split.setSizes([540, 210])
-        main_split.setStretchFactor(0, 4)
-        main_split.setStretchFactor(1, 1)
-        layout.addWidget(main_split, 1)
+        desk.setup(self, root, layout, tools, classic, self.script_panel,
+                   self._build_recent_bar(), self._build_input_bar())
+        self.overlay = SubtitleOverlay(self.settings)
 
-        layout.addWidget(self._build_recent_bar())
-        layout.addWidget(self._build_input_bar())
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "dock"):
+            desk.adapt(self)
 
-        self.overlay = SubtitleOverlay(self.settings)  # 第一句语音开始时自动出现
+    def open_review(self):
+        self.stage_tabs.setCurrentIndex(2)
+        self.review.refresh()
 
     ACTIVE_BUTTON_STYLE = (
         "QPushButton:checked { background: #2fae74; border-color: #2fae74; color: white; }"
     )
 
     def _build_top_bar(self) -> QWidget:
-        bar = QWidget()
-        stack = QVBoxLayout(bar)
-        stack.setContentsMargins(0, 0, 0, 0)
-        stack.setSpacing(14)
-        row = QHBoxLayout()
-        row.setSpacing(10)
-        stack.addLayout(row)
-
-        title = QLabel("留子答辩器  /  LIVE")
-        title.setStyleSheet(f"font-size: 23px; font-weight: 700; color: {TEXT_MAIN};")
-        row.addWidget(title)
-
+        self.tools, stack = desk.sheet(self, "会前准备", 900)
+        bar = self.tools
         self.state_pill = QLabel("未开始")
         self.state_pill.setAlignment(Qt.AlignCenter)
-        self.state_pill.setFixedWidth(130)
         self._set_pill("idle")
-        row.addWidget(self.state_pill)
-
         self.latency_label = QLabel("")
-        self.latency_label.setStyleSheet(f"color: {TEXT_DIM};")
-        row.addWidget(self.latency_label)
-
-        row.addStretch(1)
-        row.addWidget(self._build_scene_bar())
-        row.addSpacing(12)
-
+        self.latency_label.setObjectName("dim")
+        stack.addWidget(self._build_scene_bar())
         self.focus_check = QCheckBox("专注模式")
-        self.focus_check.setToolTip("隐藏助答和时间轴，放大双方字幕")
-        self.focus_check.toggled.connect(lambda enabled: (
-            self.qa_panel.setVisible(not enabled), self.timeline_panel.setVisible(not enabled)))
-        row.addWidget(self.focus_check)
+        self.focus_check.setToolTip("暂时收起助答，放大双语字幕。录音状态保持可见。")
         row = QHBoxLayout()
-        row.setSpacing(8)
         stack.addLayout(row)
         self.continuous_check = QCheckBox("持续监听")
         self.continuous_check.setChecked(bool(self.settings.get("continuous_enabled", False)))
         self.continuous_check.setToolTip("仅改变按钮操作方式，不自动开启原声或翻译。关闭：按住生效，松开停止。开启：单击开、再单击关；切换模式不会自动跳回。")
         self.continuous_check.toggled.connect(self._on_continuous_toggled)
-        row.addWidget(self.continuous_check)
 
         self.overlay_check = QCheckBox("字幕悬浮窗")
         self.overlay_check.setChecked(bool(self.settings.get("overlay_enabled", True)))
         self.overlay_check.toggled.connect(self._on_overlay_toggled)
-        row.addWidget(self.overlay_check)
 
         self.direct_button = TalkButton(f"原声 ({self._hotkey_label('direct_hotkey', 'F8')})")
         self.direct_button.setCheckable(True)
         self.direct_button.setToolTip("按住将原声送入会议，松开停止；开启持续监听后改为单击开关。")
-        self.direct_button.setStyleSheet(self.ACTIVE_BUTTON_STYLE)
+        desk_style(self.direct_button, self.ACTIVE_BUTTON_STYLE)
         self.direct_button.pressed.connect(lambda: self._input_press("direct", "mouse"))
         self.direct_button.released.connect(lambda: self._input_release("direct", "mouse"))
         self.direct_button.hold_released.connect(lambda: self._input_release("direct", "mouse"))
         self.direct_button.clicked.connect(self._refresh_input_buttons)
-        row.addWidget(self.direct_button)
 
         self.translate_button = TalkButton(f"翻译 ({self._hotkey_label('translate_hotkey', 'F9')})")
         self.translate_button.setCheckable(True)
         self.translate_button.setToolTip("按住识别中文，松开停止收音并处理已说内容；开启持续监听后改为单击开关。")
-        self.translate_button.setStyleSheet(self.ACTIVE_BUTTON_STYLE)
+        desk_style(self.translate_button, self.ACTIVE_BUTTON_STYLE)
         self.translate_button.pressed.connect(lambda: self._input_press("translate", "mouse"))
         self.translate_button.released.connect(lambda: self._input_release("translate", "mouse"))
         self.translate_button.hold_released.connect(lambda: self._input_release("translate", "mouse"))
         self.translate_button.clicked.connect(self._refresh_input_buttons)
-        row.addWidget(self.translate_button)
 
         self.start_button = QPushButton("开始答辩")
         self.start_button.setCheckable(True)
         self.start_button.setMinimumHeight(36)
         self.start_button.setObjectName("primaryButton")
         self.start_button.clicked.connect(self._on_toggle_defense)
-        row.addWidget(self.start_button)
 
         self.live_monitor_button = QPushButton()
         self.live_monitor_button.setCheckable(True)
-        self.live_monitor_button.setStyleSheet(self.ACTIVE_BUTTON_STYLE)
+        desk_style(self.live_monitor_button, self.ACTIVE_BUTTON_STYLE)
         self.live_monitor_button.clicked.connect(self._toggle_live_monitor)
-        row.addWidget(self.live_monitor_button)
         self._sync_live_monitor()
 
         row.addStretch(1)
         # 阿里云余额 / 本次用量 / 消费记录（顶栏中间那块空位）
         self.usage_bar = UsageBar(self.settings)
-        row.addWidget(self.usage_bar, 2)
+        stack.addWidget(self.usage_bar)
         self.check_button = QPushButton("自检")
         self.check_button.clicked.connect(self._open_self_check)
-        row.addWidget(self.check_button)
 
         self.ppt_button = QPushButton("导入论文 / PPT")
         self.ppt_button.setToolTip(
@@ -622,12 +582,11 @@ class DefenseWindow(QMainWindow):
         row.addWidget(self.voice_compare_button)
         self.settings_button = QPushButton("设置")
         self.settings_button.clicked.connect(self._open_settings)
-        row.addWidget(self.settings_button)
+        self.bed, bed_layout = desk.sheet(self, "背景声设置", 740)
         background_row = QHBoxLayout()
         self.background_toggle = QPushButton("背景声")
         self.background_toggle.setCheckable(True)
         self.background_toggle.clicked.connect(self._toggle_background)
-        background_row.addWidget(self.background_toggle)
         self.background_combo = NoWheelComboBox()
         for key, label in BACKGROUND_CHOICES:
             self.background_combo.addItem(label, key)
@@ -645,9 +604,10 @@ class DefenseWindow(QMainWindow):
         background_row.addWidget(self.background_volume)
         self.background_level_label = QLabel()
         background_row.addWidget(self.background_level_label)
-        background_row.addWidget(QLabel("实录背景 · 开始答辩后输出"))
+        bed_layout.addWidget(QLabel("实录背景 · 开始答辩后输出。主界面可以一键开关。"))
         background_row.addStretch(1)
-        stack.addLayout(background_row)
+        bed_layout.addLayout(background_row)
+        self.bed.resize(740, 160)
         self._last_background_mode = "room"
         self._sync_background_controls()
         return bar
@@ -705,65 +665,65 @@ class DefenseWindow(QMainWindow):
 
     def _build_my_panel(self) -> QWidget:
         panel = QFrame()
-        panel.setStyleSheet(self._panel_style())
+        desk_style(panel, self._panel_style())
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(6)
 
         header = QLabel("01  我的发言 · 中文 → 英文")
-        header.setStyleSheet(f"color: {ACCENT}; font-weight: 600;")
+        desk_style(header, f"color: {ACCENT}; font-weight: 600;")
         layout.addWidget(header)
 
         self.mic_preview = QLabel("准备好后开始答辩，按 F9 或开启持续监听。")
         self.mic_preview.setWordWrap(True)
-        self.mic_preview.setStyleSheet(f"color: {TEXT_DIM}; font-style: italic;")
+        desk_style(self.mic_preview, f"color: {TEXT_DIM}; font-style: italic;")
         layout.addWidget(self.mic_preview)
 
         live_caption = QLabel("英文译文")
-        live_caption.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(live_caption, f"color: {TEXT_DIM};")
         layout.addWidget(live_caption)
 
         self.live_english = QLabel("Your words, in your voice.")
         self.live_english.setWordWrap(True)
-        self.live_english.setStyleSheet(f"color: {TEXT_MAIN}; font-size: 20px; font-weight: 500;")
+        desk_style(self.live_english, f"color: {TEXT_MAIN}; font-size: 20px; font-weight: 500;")
         layout.addWidget(self.live_english)
 
         self.my_history = QTextBrowser()
         self.my_history.setOpenExternalLinks(False)
-        self.my_history.setStyleSheet("QTextBrowser { background: transparent; border: none; }")
+        desk_style(self.my_history, "QTextBrowser { background: transparent; border: none; }")
         layout.addWidget(self.my_history, 1)
         return panel
 
     def _build_committee_panel(self) -> QWidget:
         panel = QFrame()
-        panel.setStyleSheet(self._panel_style())
+        desk_style(panel, self._panel_style())
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(6)
 
         header_row = QHBoxLayout()
         header = QLabel("02  评委提问 · 英文 → 中文")
-        header.setStyleSheet(f"color: {OK_GREEN}; font-weight: 600;")
+        desk_style(header, f"color: {OK_GREEN}; font-weight: 600;")
         header_row.addWidget(header)
         header_row.addStretch(1)
         self.committee_device_label = QLabel("")
-        self.committee_device_label.setStyleSheet("color: #ffd400;")
+        desk_style(self.committee_device_label, "color: #ffd400;")
         header_row.addWidget(self.committee_device_label)
         layout.addLayout(header_row)
 
         self.committee_preview = QLabel("（开始答辩后自动监听：微信/Teams 里对方说话会转成中文字幕）")
         self.committee_preview.setWordWrap(True)
-        self.committee_preview.setStyleSheet(f"color: {TEXT_DIM}; font-style: italic;")
+        desk_style(self.committee_preview, f"color: {TEXT_DIM}; font-style: italic;")
         layout.addWidget(self.committee_preview)
 
         self.live_committee_zh = QLabel("")
         self.live_committee_zh.setWordWrap(True)
-        self.live_committee_zh.setStyleSheet(f"color: {TEXT_MAIN}; font-size: 20px; font-weight: 500;")
+        desk_style(self.live_committee_zh, f"color: {TEXT_MAIN}; font-size: 20px; font-weight: 500;")
         layout.addWidget(self.live_committee_zh)
 
         self.committee_history = QTextBrowser()
         self.committee_history.setOpenExternalLinks(False)
-        self.committee_history.setStyleSheet("QTextBrowser { background: transparent; border: none; }")
+        desk_style(self.committee_history, "QTextBrowser { background: transparent; border: none; }")
         layout.addWidget(self.committee_history, 1)
         return panel
 
@@ -778,7 +738,7 @@ class DefenseWindow(QMainWindow):
         layout.setSpacing(4)
         header_row = QHBoxLayout()
         caption = QLabel("对话记录  /  上下文连续保留")
-        caption.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(caption, f"color: {TEXT_DIM};")
         header_row.addWidget(caption)
         self.timeline_pause_button = QPushButton("⏸ 暂停朗读")
         self.timeline_pause_button.setToolTip("暂停正在读的语音（重播、助答、快捷用语都算）；再点一次接着读")
@@ -786,13 +746,12 @@ class DefenseWindow(QMainWindow):
         header_row.addWidget(self.timeline_pause_button)
         header_row.addStretch(1)
         self.memory_label = QLabel("")
-        self.memory_label.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.memory_label, f"color: {TEXT_DIM};")
         header_row.addWidget(self.memory_label)
         self.auto_record_check = QCheckBox("自动录音")
         self.auto_record_check.setChecked(bool(self.settings.get("auto_record", True)))
         self.auto_record_check.setToolTip("开始答辩时自动录音；答辩中勾选或取消立即生效。老师声音与麦克风分别保存")
         self.auto_record_check.toggled.connect(self.engine.set_auto_record)
-        header_row.addWidget(self.auto_record_check)
         save_archive_button = QPushButton("保存本场记录")
         save_archive_button.clicked.connect(self._on_save_archive)
         header_row.addWidget(save_archive_button)
@@ -811,7 +770,6 @@ class DefenseWindow(QMainWindow):
         self.recording_status_label = QLabel("录音未开启")
         self.recording_status_label.setWordWrap(True)
         self.recording_status_label.setToolTip("显示实际写入录音文件的时长；等待声音时请确认会议声音从所选评委设备播放")
-        layout.addWidget(self.recording_status_label)
 
         self.timeline = QTableWidget(0, 6)
         self.timeline.setHorizontalHeaderLabels(["时间", "谁", "原文", "译文", "延迟", "重播"])
@@ -824,19 +782,32 @@ class DefenseWindow(QMainWindow):
         self.timeline.verticalHeader().setVisible(False)
         self.timeline.setEditTriggers(QTableWidget.NoEditTriggers)
         self.timeline.setSelectionBehavior(QTableWidget.SelectRows)
-        self.timeline.setStyleSheet(
+        desk_style(self.timeline,
             "QTableWidget { background: " + PANEL_BG_2 + "; color: " + TEXT_MAIN + "; gridline-color: #2a3040; }"
             "QHeaderView::section { background: #1d2230; color: " + TEXT_DIM + "; border: none; padding: 4px; }"
         )
         layout.addWidget(self.timeline)
         return container
 
+    def _check_health(self):
+        if self.engine.recorder or self.engine.mic_recorder:
+            self.engine._submit(self.engine.check_recording, "检查录音")
+
     def _refresh_recording_status(self) -> None:
-        state, message = self.engine.recording_status()
+        snapshot = self.engine.recording_status()
+        if isinstance(snapshot, tuple) and len(snapshot) == 2:
+            state, message = snapshot
+        else:
+            state, message = "waiting", "录音状态暂不可用，请检查设备"
         color = {"recording": "#2fd19b", "error": "#ff6262",
                  "waiting": "#f5a623"}.get(state, TEXT_DIM)
+        self.recording_status_label.setToolTip(message)
         self.recording_status_label.setText(message)
-        self.recording_status_label.setStyleSheet(f"color: {color};")
+        if state == "error" and message != getattr(self, "_last_recording_alert", None):
+            self.statusBar().showMessage(message, 12000)
+            QApplication.alert(self, 4000)
+        self._last_recording_alert = message if state == "error" else ""
+        desk_style(self.recording_status_label, f"color: {color};")
 
     def _build_recent_bar(self) -> QWidget:
         bar = QWidget()
@@ -844,12 +815,12 @@ class DefenseWindow(QMainWindow):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
         caption = QLabel("最近 5 句：")
-        caption.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(caption, f"color: {TEXT_DIM};")
         row.addWidget(caption)
         for index in range(5):
             button = QPushButton("")
             button.setCheckable(False)
-            button.setStyleSheet(
+            desk_style(button,
                 "QPushButton { background: #2b2410; border: 1px solid #f5a623;"
                 " color: #ffd97a; text-align: left; padding: 4px 10px; }"
                 "QPushButton:hover { background: #3d3317; }"
@@ -878,6 +849,7 @@ class DefenseWindow(QMainWindow):
         if sentence in self._recent_spoken:
             self._recent_spoken.remove(sentence)
         self._recent_spoken.insert(0, sentence)
+        self.recent.setVisible(self.stage_tabs.currentIndex() != 2 and (not self.isVisible() or self.height() >= 750 or self.recent_switch.isChecked()))
         del self._recent_spoken[5:]
         self._rebuild_recent_buttons()
 
@@ -906,26 +878,26 @@ class DefenseWindow(QMainWindow):
         row.setSpacing(8)
 
         self.text_input = QLineEdit()
-        self.text_input.setPlaceholderText("应急输入：手动输入中文（回车翻译并用你的音色说出），勾选后直接朗读英文原文")
+        self.text_input.setPlaceholderText("输入中文，按 Enter 翻译并朗读…")
         self.text_input.returnPressed.connect(self._on_send_text)
         row.addWidget(self.text_input, 1)
 
         self.direct_speak_checkbox = QCheckBox("直接朗读英文")
-        self.direct_speak_checkbox.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.direct_speak_checkbox, f"color: {TEXT_DIM};")
         row.addWidget(self.direct_speak_checkbox)
 
         send_button = QPushButton("发送")
+        send_button.setObjectName("primaryButton")
+        desk.icon(send_button, "SendHorizontal", 16, "#ffffff")
         send_button.clicked.connect(self._on_send_text)
         row.addWidget(send_button)
 
         self.input_pause_button = QPushButton("⏸ 暂停")
         self.input_pause_button.setToolTip("暂停正在读的语音；再点一次从停下的地方接着读")
         self.input_pause_button.clicked.connect(self._toggle_pause)
-        row.addWidget(self.input_pause_button)
 
-        stop_button = QPushButton("停止语音 (Esc)")
+        self.stop_button = stop_button = QPushButton("停止语音 (Esc)")
         stop_button.clicked.connect(self.signals.cancel_requested.emit)
-        row.addWidget(stop_button)
         return bar
 
     def _toggle_pause(self) -> None:
@@ -938,51 +910,6 @@ class DefenseWindow(QMainWindow):
             self.input_pause_button.setText("▶ 继续" if paused else "⏸ 暂停")
 
     # -------------------------------------------------------------- theme
-    def _apply_dark_theme(self) -> None:
-        app = QApplication.instance()
-        if app is None:
-            return
-        app.setFont(QFont("Microsoft YaHei UI", 10))
-        palette = QPalette()
-        palette.setColor(QPalette.Window, QColor(PANEL_BG))
-        palette.setColor(QPalette.WindowText, QColor(TEXT_MAIN))
-        palette.setColor(QPalette.Base, QColor(PANEL_BG_2))
-        palette.setColor(QPalette.Text, QColor(TEXT_MAIN))
-        palette.setColor(QPalette.Button, QColor("#232936"))
-        palette.setColor(QPalette.ButtonText, QColor(TEXT_MAIN))
-        palette.setColor(QPalette.Highlight, QColor(ACCENT))
-        palette.setColor(QPalette.HighlightedText, QColor("#ffffff"))
-        palette.setColor(QPalette.PlaceholderText, QColor(TEXT_DIM))
-        app.setPalette(palette)
-        app.setStyleSheet(
-            f"""
-            QMainWindow, QDialog {{ background: {PANEL_BG}; }}
-            QPushButton {{
-                background: #232936; color: {TEXT_MAIN};
-                border: 1px solid #2e3648; border-radius: 6px; padding: 6px 14px;
-            }}
-            QPushButton:hover {{ background: #2b3345; }}
-            QPushButton:checked {{ background: {ACCENT}; border-color: {ACCENT}; color: white; }}
-            QLineEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
-                background: {PANEL_BG_2}; color: {TEXT_MAIN};
-                border: 1px solid #2e3648; border-radius: 6px; padding: 5px 8px;
-            }}
-            QTableWidget {{ alternate-background-color: #171b25; }}
-            QLabel {{ color: {TEXT_MAIN}; }}
-            QPushButton#primaryButton {{ background: #2563eb; border-color: #3b82f6; color: white; font-weight: 600; }}
-            QPushButton#primaryButton:hover {{ background: #3b82f6; }}
-            QPushButton:disabled {{ color: #677a94; background: #172236; border-color: #24324a; }}
-            QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus {{ border-color: #60a5fa; }}
-            QScrollArea {{ border: none; background: transparent; }}
-            QScrollBar:vertical {{ width: 9px; background: transparent; margin: 0; }}
-            QScrollBar::handle:vertical {{ background: #36465f; border-radius: 4px; min-height: 28px; }}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
-            QSplitter::handle {{ background: #24324a; }}
-            QStatusBar {{ color: #9aaec9; border-top: 1px solid #24324a; padding: 4px; }}
-            QToolTip {{ background: #25344e; color: #eef4ff; border: 1px solid #496184; padding: 6px; }}
-            """
-        )
-
     def _panel_style(self) -> str:
         return (
             f"QFrame {{ background: {PANEL_BG_2}; border: 1px solid #232a3a; border-radius: 10px; }}"
@@ -992,7 +919,7 @@ class DefenseWindow(QMainWindow):
     def _set_pill(self, state: str) -> None:
         text, color = STATE_TEXT.get(state, ("未知", TEXT_DIM))
         self.state_pill.setText(text)
-        self.state_pill.setStyleSheet(
+        desk_style(self.state_pill,
             f"background: {color}; color: white; border-radius: 12px; font-weight: 600; padding: 3px 0;"
         )
 
@@ -1005,6 +932,7 @@ class DefenseWindow(QMainWindow):
         self.signals.status_message.connect(self.statusBar().showMessage)
         self.signals.error_message.connect(self._show_error)
         self.signals.mic_preview.connect(self.mic_preview.setText)
+        self.signals.mic_preview.connect(lambda text: self.chat.draft("我", text))
         self.signals.committee_preview.connect(self._on_committee_preview)
         self.signals.my_segment.connect(self._on_my_segment)
         self.signals.my_delta.connect(self._on_my_delta)
@@ -1023,7 +951,7 @@ class DefenseWindow(QMainWindow):
 
     def _on_latency(self, seg_id, milliseconds):
         self.latency_label.setText(f"识别结束 → 发声  {milliseconds / 1000:.1f} s")
-        self.latency_label.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.latency_label, f"color: {TEXT_DIM};")
         row = self._timeline_rows.get(seg_id)
         if row is not None:
             self.timeline.setItem(row, 4, QTableWidgetItem(f"{milliseconds / 1000:.1f}s"))
@@ -1069,6 +997,7 @@ class DefenseWindow(QMainWindow):
         self.translate_button.setText(f"翻译 ({self._hotkey_label('translate_hotkey', 'F9')})")
 
     def _on_cancel(self) -> None:
+        self.review.stop()
         if self.overlay is not None:
             self.overlay.stop()
         self.engine.interrupt_speech()
@@ -1091,6 +1020,7 @@ class DefenseWindow(QMainWindow):
         return not self.continuous_check.isChecked()
 
     def _input_press(self, mode, source):
+        self.review.stop()
         if self._script_active() and self.script_panel.is_playing():
             # 讲稿正在读，老师打断要你说话：先把讲稿停在原处，免得两个声音叠在一起
             self.script_panel.pause()
@@ -1178,6 +1108,11 @@ class DefenseWindow(QMainWindow):
             self._show_selected_committee_device()
             self.qa_panel.clear_collected_question()
         self._set_pill(state)
+        if state == "idle":
+            self.chat.drafts.clear()
+            self.chat.render()
+        if state != "idle":
+            self.review.stop()
         self.start_button.setChecked(state != "idle")
         self.start_button.setText("结束答辩" if state != "idle" else "开始答辩")
         direct = state == "direct" and self.engine._direct_requested is not False
@@ -1197,6 +1132,8 @@ class DefenseWindow(QMainWindow):
             self.mic_preview.setText("（按住「翻译」或 F9 说话，松开停止；勾选「持续监听」后改为单击开关）")
         if state == "idle" and self._pending_audio_prompt:
             self._pending_audio_prompt = False
+            if self.stage_tabs.currentIndex() == 2:
+                self.review.refresh()
             self._prompt_meeting_audio()
 
     def _prompt_meeting_audio(self) -> None:
@@ -1227,14 +1164,17 @@ class DefenseWindow(QMainWindow):
     def _show_error(self, message: str) -> None:
         self.statusBar().showMessage(message, 8000)
         self.latency_label.setText(message[:60])
-        self.latency_label.setStyleSheet(f"color: {ERR_RED};")
+        desk_style(self.latency_label, f"color: {ERR_RED};")
 
     def _on_my_segment(self, seg_id: int, text: str) -> None:
         self.mic_preview.setText(text)
         self.live_english.setText("…")
+        self.chat.pending[seg_id] = text
+        self.chat.draft("我", text)
 
     def _on_my_delta(self, seg_id: int, so_far: str) -> None:
         self.live_english.setText(so_far)
+        self.chat.draft("我", so_far)
 
     def _on_my_done(self, seg_id: int, english: str, latency_ms: int) -> None:
         self.live_english.setText(english)
@@ -1243,7 +1183,7 @@ class DefenseWindow(QMainWindow):
         color = OK_GREEN if seconds and seconds <= 2.5 else (WARN_ORANGE if seconds <= 4 else ERR_RED)
         if seconds:
             self.latency_label.setText(f"上一句端到端延迟：{seconds:.1f} 秒")
-            self.latency_label.setStyleSheet(f"color: {color}; font-weight: 600;")
+            desk_style(self.latency_label, f"color: {color}; font-weight: 600;")
         self.my_history.append(
             f"<p style='margin:2px 0'><span style='color:{TEXT_DIM}'>#{seg_id} · {seconds:.1f}s</span><br>"
             f"<span style='font-size:14px'>{html.escape(english)}</span></p>"
@@ -1260,6 +1200,7 @@ class DefenseWindow(QMainWindow):
 
     def _on_committee_preview(self, text: str) -> None:
         self.committee_preview.setText(text)
+        self.chat.draft("评委", text)
         self.qa_panel.note_committee_activity(text)
 
     def _on_committee_done(self, seg_id: int, english: str, chinese: str) -> None:
@@ -1299,6 +1240,9 @@ class DefenseWindow(QMainWindow):
         record = next((item for item in self.engine.segments() if item.seg_id == seg_id), None)
         zh_source = record.source if record is not None else ""
         shown_source = zh_source or ("（手动输入）" if who == "我" else text)
+        if who == "我":
+            shown_source = self.chat.pending.pop(seg_id, shown_source)
+        self.chat.push(seg_id, who, shown_source, translation or "")
         row = self._timeline_rows.get(seg_id)
         if row is None:
             # 最新在最上面：已有行整体下移
@@ -1335,6 +1279,7 @@ class DefenseWindow(QMainWindow):
 
     # ------------------------------------------------------------ handlers
     def _on_toggle_defense(self) -> None:
+        self.review.stop()
         if self.engine.state == "idle":
             self.engine.set_listening(False)
             self.engine.start_defense()
@@ -1368,6 +1313,10 @@ class DefenseWindow(QMainWindow):
             self.my_history.clear()
             self.committee_history.clear()
             self._committee_transcripts.clear()
+            self.chat.turns.clear()
+            self.chat.pending.clear()
+            self.chat.drafts.clear()
+            self.chat.render()
             self.memory_label.setText("")
 
     def _on_send_text(self) -> None:
@@ -1827,14 +1776,14 @@ class DefenseWindow(QMainWindow):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
         caption = QLabel("情景模式")
-        caption.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(caption, f"color: {TEXT_DIM};")
         row.addWidget(caption)
         self.scene_combo = NoWheelComboBox()
         self.scene_combo.setMinimumWidth(200)
         self.scene_combo.activated.connect(self._on_scene_chosen)
         row.addWidget(self.scene_combo)
         voice_caption = QLabel("音色")
-        voice_caption.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(voice_caption, f"color: {TEXT_DIM};")
         row.addWidget(voice_caption)
         self.voice_scene_combo = NoWheelComboBox()
         self.voice_scene_combo.setMinimumWidth(180)
@@ -1902,7 +1851,7 @@ class DefenseWindow(QMainWindow):
             "锁定时不能切换情景模式和音色，防止答辩中误触。点一下解锁；切换生效后会自动重新锁上。"
             if locked else "点一下重新锁上"
         )
-        self.scene_lock_button.setStyleSheet(
+        desk_style(self.scene_lock_button,
             "" if locked else "QPushButton { background: #3d3317; border: 1px solid #f5a623; color: #ffd97a; }"
         )
         for widget in (combo, voice, self.scene_more_button):
@@ -1991,6 +1940,11 @@ class DefenseWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self.recording_timer.stop()
+        self.audio_timer.stop()
+        self._health_timer.stop()
+        self.review.stop()
+        if self.review.busy():
+            self.review.worker.join(timeout=3)
         self._restore_error_hooks()
         try:
             save_session(self.settings.base_dir)   # 本场用量写进「消费记录」
@@ -2229,19 +2183,19 @@ class QaPanel(QFrame):
         self._apply_font_size()
 
     def _build_ui(self) -> None:
-        self.setStyleSheet(self._panel_style())
+        desk_style(self, self._panel_style())
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(6)
 
         header = QHBoxLayout()
         title = QLabel("AI 助答")
-        title.setStyleSheet(f"color: {QA_ACCENT}; font-weight: 600;")
+        desk_style(title, f"color: {QA_ACCENT}; font-weight: 600;")
         header.addWidget(title)
         self.auto_check = QCheckBox("自动")
         self.auto_check.setToolTip("收集评委连续多句，停止说话约 3 秒后才提交整题。长停顿时可关闭自动，等评委说完点「提交整题」。朗读仍需你点。")
         self.auto_check.setChecked(bool(self.settings.get("qa_auto", True)))
-        self.auto_check.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.auto_check, f"color: {TEXT_DIM};")
         self.auto_check.toggled.connect(self._on_question_auto_toggled)
         header.addWidget(self.auto_check)
         self.submit_question_button = QPushButton("提交整题")
@@ -2253,7 +2207,7 @@ class QaPanel(QFrame):
             "找到就直接弹出准备好的答案，找不到才让大模型现场生成。"
         )
         self.bank_check.setChecked(bool(self.settings.get("qa_bank_enabled", True)))
-        self.bank_check.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.bank_check, f"color: {TEXT_DIM};")
         self.bank_check.toggled.connect(
             lambda checked: self.settings.set("qa_bank_enabled", bool(checked))
         )
@@ -2274,7 +2228,7 @@ class QaPanel(QFrame):
         header.addWidget(self.strictness_combo)
         self.thinking_check = QCheckBox("深度思考")
         self.thinking_check.setChecked(bool(self.settings.get("qa_thinking", False)))
-        self.thinking_check.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.thinking_check, f"color: {TEXT_DIM};")
         self.thinking_check.setToolTip(
             "只影响「问答库没命中、现场生成」的情况。\n"
             "开启后模型先推理再作答，答得更准但要多等几秒到几十秒。"
@@ -2285,7 +2239,7 @@ class QaPanel(QFrame):
         header.addWidget(self.thinking_check)
         self.popup_check = QCheckBox("弹窗")
         self.popup_check.setChecked(bool(self.settings.get("qa_popup", True)))
-        self.popup_check.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.popup_check, f"color: {TEXT_DIM};")
         self.popup_check.setToolTip(
             "评委提问后弹出置顶小窗：评委的问题（中英）+ 回答 +「回答 / 不回答」。\n"
             "Windows 10 以上这个小窗不会出现在屏幕共享和录屏里。"
@@ -2312,7 +2266,8 @@ class QaPanel(QFrame):
         layout.addLayout(header)
 
         model_row = QHBoxLayout()
-        model_row.addWidget(QLabel("现场生成模型"))
+        self.model_label = QLabel("现场生成模型")
+        model_row.addWidget(self.model_label)
         self.model_combo = NoWheelComboBox()
         fill_model_combo(self.model_combo, QA_MODELS, str(self.settings.get("qa_model", "qwen3.8-max")), RECOMMENDED_QA)
         self.model_combo.setMinimumWidth(120)
@@ -2322,7 +2277,6 @@ class QaPanel(QFrame):
         model_row.addWidget(self.model_combo, 1)
         # 问答库按钮放到这一行：标题行勾选框多，挤在一起时按钮上的字会被截掉
         model_row.addWidget(self.bank_button)
-        layout.addLayout(model_row)
 
         question_row = QHBoxLayout()
         self.intent_check = QCheckBox("整题意图理解")
@@ -2351,12 +2305,19 @@ class QaPanel(QFrame):
         self.intent_thinking_check.toggled.connect(self._on_intent_config_changed)
         question_row.addWidget(self.intent_thinking_check)
         question_row.addWidget(self.submit_question_button)
-        layout.addLayout(question_row)
+        self.setObjectName("assistant")
+        desk_style(self, "")
+        title.setObjectName("purple")
+        desk_style(title, "")
+        sparkle = QLabel()
+        desk.icon(sparkle, "Sparkles", 22)
+        header.insertWidget(0, sparkle)
+        desk.qa_controls(self, header, model_row, question_row)
         self._update_intent_controls()
 
         # 中间内容放进滚动区：面板高度不够时滚动，而不是让控件互相压叠
         body = QWidget()
-        body.setStyleSheet("background: transparent;")
+        desk_style(body, "background: transparent;")
         body_layout = QVBoxLayout(body)
         body_layout.setContentsMargins(0, 0, 4, 0)
         body_layout.setSpacing(6)
@@ -2370,7 +2331,7 @@ class QaPanel(QFrame):
 
         self.note_label = QLabel("")
         self.note_label.setWordWrap(True)
-        self.note_label.setStyleSheet(f"color: {ERR_RED};")
+        desk_style(self.note_label, f"color: {ERR_RED};")
         self.note_label.setVisible(False)
         body_layout.addWidget(self.note_label)
 
@@ -2395,12 +2356,12 @@ class QaPanel(QFrame):
 
         self.question_label = QLabel("（监听评委发言中，检测到提问会先查问答库）")
         self.question_label.setWordWrap(True)
-        self.question_label.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.question_label, f"color: {TEXT_DIM};")
         body_layout.addWidget(self.question_label)
         self.intent_label = QLabel("")
         self.intent_label.setWordWrap(True)
         self.intent_label.setTextFormat(Qt.PlainText)
-        self.intent_label.setStyleSheet(f"color: {QA_ACCENT};")
+        desk_style(self.intent_label, f"color: {QA_ACCENT};")
         self.intent_label.hide()
         body_layout.addWidget(self.intent_label)
         body_layout.addStretch(1)
@@ -2408,27 +2369,28 @@ class QaPanel(QFrame):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        desk_style(scroll, "QScrollArea { background: transparent; border: none; }")
         scroll.setWidget(body)
-        scroll.setMinimumHeight(64)
-        scroll.setMaximumHeight(300)
-        layout.addWidget(scroll, 2)
+        scroll.setMinimumHeight(48)
+        scroll.setMaximumHeight(146)
+        layout.addWidget(scroll, 1)
 
         # 回答区不放进滚动区：现场最要紧的就是这两栏，任何时候都要一眼看到。
         # 左英文（读的就是它，可改），右中文（逐句对照，只看不读）。中间可拖。
-        self.answer_split = QSplitter(Qt.Horizontal)
+        self.answer_split = QSplitter(Qt.Vertical)
+        self.answer_scroll = scroll
         self.answer_split.setChildrenCollapsible(False)
 
         en_box = QWidget()
         en_layout = QVBoxLayout(en_box)
         en_layout.setContentsMargins(0, 0, 0, 0)
         en_layout.setSpacing(4)
-        self.answer_en_caption = QLabel("English · 朗读的就是这段，可以直接改")
+        self.answer_en_caption = QLabel("英文回答 · 可直接编辑")
         en_layout.addWidget(self.answer_en_caption)
         self.answer_en = AnswerEditor()
         self.answer_en.setPlaceholderText("English 回答会出现在这里。")
         self.answer_en.setToolTip("点「朗读」读的就是这里此刻的文字，可以直接改")
-        self.answer_en.setMinimumHeight(72)
+        self.answer_en.setMinimumHeight(52)
         self.answer_en.textChanged.connect(self._on_answer_edited)
         en_layout.addWidget(self.answer_en, 1)
         self.answer_split.addWidget(en_box)
@@ -2438,7 +2400,7 @@ class QaPanel(QFrame):
         zh_layout.setContentsMargins(0, 0, 0, 0)
         zh_layout.setSpacing(4)
         zh_caption_row = QHBoxLayout()
-        self.answer_zh_caption = QLabel("中文 · 可以改，改了朗读时英文自动跟上")
+        self.answer_zh_caption = QLabel("中文对照 · 可编辑")
         zh_caption_row.addWidget(self.answer_zh_caption, 1)
         self.en_to_zh_button = QPushButton("按英文改中文")
         self.en_to_zh_button.setToolTip("你改了左边英文：让大模型只改中文里意思对不上的地方")
@@ -2451,13 +2413,13 @@ class QaPanel(QFrame):
         zh_caption_row.addWidget(self.zh_to_en_button)
         zh_layout.addLayout(zh_caption_row)
         self.answer_zh = AnswerEditor()
-        self.answer_zh.setPlaceholderText("左边英文的中文意思会出现在这里。可以直接改中文，再点「按中文改英文」。")
+        self.answer_zh.setPlaceholderText("中文对照会显示在这里，也可直接修改。")
         self.answer_zh.setToolTip("中文不会被读出来。改了英文这里会自动重译；改了中文，点「朗读」时会先让英文跟上再读")
-        self.answer_zh.setMinimumHeight(72)
+        self.answer_zh.setMinimumHeight(34)
         self.answer_zh.textChanged.connect(lambda: self._on_zh_edited())
         zh_layout.addWidget(self.answer_zh, 1)
         self.answer_split.addWidget(zh_box)
-        self.answer_split.setSizes([500, 500])
+        self.answer_split.setSizes([600, 400])
         # 回答区放在一个宿主里：弹窗打开时整块搬进弹窗（同一对编辑框，不用来回同步），
         # 弹窗收起时再搬回来。
         self.answer_host = QWidget()
@@ -2472,9 +2434,13 @@ class QaPanel(QFrame):
 
         # 状态行固定两行高：自动换行的标签在窗口很矮时会和上下控件叠在一起
         self.status_label = QLabel("")
-        self.status_label.setWordWrap(True)
-        self.status_label.setStyleSheet(f"color: {TEXT_DIM};")
-        self.status_label.setFixedHeight(self.status_label.fontMetrics().lineSpacing() * 2 + 4)
+        self.status_label.setWordWrap(False)
+        desk_style(self.status_label, f"color: {TEXT_DIM};")
+        self.status_label.setFixedHeight(self.status_label.fontMetrics().lineSpacing() + 5)
+        from PySide6.QtWidgets import QSizePolicy
+        self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.answer_zh_caption.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.status_label.hide()
         layout.addWidget(self.status_label)
 
         buttons = QHBoxLayout()
@@ -2499,6 +2465,7 @@ class QaPanel(QFrame):
         self.stop_button.setMinimumHeight(46)
         self.stop_button.clicked.connect(self.stop_speech)
         buttons.addWidget(self.stop_button)
+        self.voice_row = buttons
         layout.addLayout(buttons)
         # 第二排：编辑类按钮。一排放 7 个时面板一窄字就显示不全
         buttons = QHBoxLayout()
@@ -2519,6 +2486,7 @@ class QaPanel(QFrame):
         )
         self.save_bank_button.clicked.connect(self.save_to_bank)
         buttons.addWidget(self.save_bank_button)
+        self.edit_row = buttons
         layout.addLayout(buttons)
         self._fit_buttons()
 
@@ -3155,25 +3123,25 @@ class QaPanel(QFrame):
         px = self._font_px
         small = max(12, px - 4)
         box = "border: 1px solid #2a3348; border-radius: 6px; padding: 6px;"
-        self.answer_en.setStyleSheet(
+        desk_style(self.answer_en,
             f"QPlainTextEdit {{ background: #0f1626; color: {TEXT_MAIN}; font-size: {px}px; {box} }}"
         )
-        self.answer_zh.setStyleSheet(
+        desk_style(self.answer_zh,
             f"QPlainTextEdit {{ background: #0d1a17; color: #c9f2dc; font-size: {px}px; {box} }}"
         )
         caption = f"color: {TEXT_DIM}; font-size: {small}px;"
-        self.answer_en_caption.setStyleSheet(caption)
-        self.answer_zh_caption.setStyleSheet(caption)
-        self.points_label.setStyleSheet(f"color: {OK_GREEN}; font-size: {max(13, px - 2)}px; font-weight: 600;")
-        self.note_label.setStyleSheet(f"color: {ERR_RED}; font-size: {max(13, px - 3)}px;")
-        self.source_label.setStyleSheet(f"font-size: {max(12, px - 4)}px;")
-        self.question_label.setStyleSheet(f"color: {TEXT_DIM}; font-size: {max(12, px - 4)}px;")
-        self.status_label.setStyleSheet(f"color: {TEXT_DIM}; font-size: {small}px;")
-        self.status_label.setFixedHeight(QFontMetricsForPx(small).lineSpacing() * 2 + 6)
-        self.play_button.setStyleSheet(
-            f"QPushButton {{ background: {OK_GREEN}; border: none; color: #08120c;"
+        desk_style(self.answer_en_caption, caption)
+        desk_style(self.answer_zh_caption, caption)
+        desk_style(self.points_label, f"color: {OK_GREEN}; font-size: {max(13, px - 2)}px; font-weight: 600;")
+        desk_style(self.note_label, f"color: {ERR_RED}; font-size: {max(13, px - 3)}px;")
+        desk_style(self.source_label, f"font-size: {max(12, px - 4)}px;")
+        desk_style(self.question_label, f"color: {TEXT_DIM}; font-size: {max(12, px - 4)}px;")
+        desk_style(self.status_label, f"color: {TEXT_DIM}; font-size: {small}px;")
+        self.status_label.setFixedHeight(QFontMetricsForPx(small).lineSpacing() + 6)
+        desk_style(self.play_button,
+            f"QPushButton {{ background: #5b50e4; border: none; color: #ffffff;"
             f" font-weight: 700; font-size: {max(15, px - 1)}px; }}"
-            f"QPushButton:hover {{ background: #4fe0a4; }}"
+            f"QPushButton:hover {{ background: #4c42ce; }}"
         )
         self.play_button.setMinimumHeight(max(46, int(px * 2.4)))
         self._fit_buttons()
@@ -3186,7 +3154,9 @@ class QaPanel(QFrame):
 
     def _on_qa_status(self, message: str) -> None:
         self.status_label.setText(message)
-        self.status_label.setStyleSheet(f"color: {TEXT_DIM};")
+        self.status_label.setToolTip(message)
+        self.status_label.setVisible(bool(message))
+        desk_style(self.status_label, f"color: {TEXT_DIM};")
         if self.popup is not None and self.popup.isVisible():
             self.popup.status_label.setText(message)
 
@@ -3448,7 +3418,7 @@ class QaPanel(QFrame):
 
     # ------------------------------------------------------------ 朗读按钮状态
     PLAY_STYLES = {
-        "idle": ("#3ecf8e", "#08120c", "#4fe0a4"),
+        "idle": ("#5b50e4", "#ffffff", "#4c42ce"),
         "pending": ("#f5c542", "#1a1400", "#f7d56a"),
         "playing": ("#e5484d", "#ffffff", "#ef6a6e"),
         "paused": ("#b8474b", "#ffffff", "#c95a5e"),
@@ -3466,7 +3436,7 @@ class QaPanel(QFrame):
                  f"QPushButton:hover {{ background: {hover}; }}")
         for button in self._play_buttons():
             button.setText(label)
-            button.setStyleSheet(style)
+            desk_style(button, style)
         if state in ("pending", "playing", "paused"):
             if not self._state_timer.isActive():
                 self._state_timer.start()
@@ -3640,7 +3610,7 @@ class AnswerPopup(QWidget):
         # 弹出来不抢焦点：你可能正在 Teams / PPT 里操作
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setWindowTitle("评委提问 · 要回答吗？")
-        self.setStyleSheet(f"AnswerPopup {{ background: {PANEL_BG_2}; }} QLabel {{ color: {TEXT_MAIN}; }}")
+        desk_style(self, f"AnswerPopup {{ background: {PANEL_BG_2}; }} QLabel {{ color: {TEXT_MAIN}; }}")
         self.resize(900, 600)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 12)
@@ -3661,7 +3631,7 @@ class AnswerPopup(QWidget):
         question_scroll.setWidget(question_body)
         layout.addWidget(question_scroll)
         ask = QLabel("评委问：")
-        ask.setStyleSheet(f"color: {QA_ACCENT}; font-weight: 600;")
+        desk_style(ask, f"color: {QA_ACCENT}; font-weight: 600;")
         question_layout.addWidget(ask)
         self.question_en = QLabel("")
         self.question_en.setWordWrap(True)
@@ -3699,6 +3669,7 @@ class AnswerPopup(QWidget):
 
         self.status_label = QLabel("")
         self.status_label.setWordWrap(True)
+        self.status_label.hide()
         layout.addWidget(self.status_label)
 
         buttons = QHBoxLayout()
@@ -3733,24 +3704,24 @@ class AnswerPopup(QWidget):
         px = panel._font_px
         pending = " ".join(part[0] for part in panel._question_parts.values())
         self.question_en.setText(pending or panel._question or "（评委原话见中间字幕栏）")
-        self.question_en.setStyleSheet(f"color: {TEXT_MAIN}; font-size: {px + 2}px; font-weight: 600;")
+        desk_style(self.question_en, f"color: {TEXT_MAIN}; font-size: {px + 2}px; font-weight: 600;")
         chinese = "\n".join(part[1] for part in panel._question_parts.values() if part[1]) if pending else panel._question_zh
         self.question_zh.setText(chinese)
         self.question_zh.setVisible(bool(chinese))
         self.model_label.setText(f"{panel.model_combo.currentData()} · 第一人称回答")
         self.model_label.setToolTip("与主助答面板共用已导入论文、预习笔记和问答库；未导入论文时会明确提示")
         self.generate_button.setEnabled(bool(pending or panel._question.strip()))
-        self.question_zh.setStyleSheet(f"color: #c9f2dc; font-size: {px}px;")
+        desk_style(self.question_zh, f"color: #c9f2dc; font-size: {px}px;")
         entry = panel._current_entry
         # 预案问题已经在顶部来源行里（「预案问题：…」），这里不重复
         self.bank_question.setVisible(False)
         source = panel.source_label.text()
         self.source_label.setText(source or f"<span style='color:{TEXT_DIM}'>正在准备回答…</span>")
-        self.source_label.setStyleSheet(f"font-size: {max(12, px - 4)}px;")
+        desk_style(self.source_label, f"font-size: {max(12, px - 4)}px;")
         self.restore_button.setEnabled(entry is not None)
         self.status_label.setText(panel.status_label.text())
-        self.status_label.setStyleSheet(f"color: {TEXT_DIM}; font-size: {max(12, px - 4)}px;")
-        self.play_button.setStyleSheet(panel.play_button.styleSheet())
+        desk_style(self.status_label, f"color: {TEXT_DIM}; font-size: {max(12, px - 4)}px;")
+        desk_style(self.play_button, panel.play_button.styleSheet())
         if getattr(panel, "_play_state", "idle") != "idle" or panel._played_text:
             self.play_button.setText(panel.play_button.text())
         else:
@@ -3771,12 +3742,12 @@ class AnswerPopup(QWidget):
         if not phrases or player is None:
             return
         caption = QLabel("应急：")
-        caption.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(caption, f"color: {TEXT_DIM};")
         self.star_row.addWidget(caption)
         for phrase in phrases[:6]:
             button = QPushButton(phrase.label())
             button.setToolTip(phrase.en)
-            button.setStyleSheet(
+            desk_style(button,
                 "QPushButton { background: #2b2410; border: 1px solid #f5a623; color: #ffd97a; padding: 4px 8px; }"
             )
             button.clicked.connect(lambda _checked=False, p=phrase: player(p))
@@ -3956,7 +3927,7 @@ class QuickPhrasePanel(QFrame):
         self.on_changed = None       # 主窗口接上：改了用语后触发后台预渲染
         self.on_auto_render_disabled = None
         self._buttons: dict[str, QPushButton] = {}
-        self.setStyleSheet(
+        desk_style(self,
             f"QuickPhrasePanel {{ background: {PANEL_BG_2}; border: 1px solid #232a3a; border-radius: 10px; }}"
             "QLabel { border: none; }"
         )
@@ -3965,18 +3936,18 @@ class QuickPhrasePanel(QFrame):
         layout.setSpacing(4)
         header = QHBoxLayout()
         title = QLabel("快捷用语")
-        title.setStyleSheet(f"color: {QA_ACCENT}; font-weight: 600;")
+        desk_style(title, f"color: {QA_ACCENT}; font-weight: 600;")
         header.addWidget(title)
         hint = QLabel("点一下就用你的声音说（Esc 停）")
-        hint.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(hint, f"color: {TEXT_DIM};")
         header.addWidget(hint)
         header.addStretch(1)
         self.ready_label = QLabel("")
-        self.ready_label.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.ready_label, f"color: {TEXT_DIM};")
         header.addWidget(self.ready_label)
         self.auto_render_check = QCheckBox("自动预渲染")
         self.auto_render_check.setChecked(bool(settings.get("prerender_auto", False)))
-        self.auto_render_check.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.auto_render_check, f"color: {TEXT_DIM};")
         self.auto_render_check.setToolTip(
             "开着：启动后、换音色后、问答库或快捷用语有变化时，在后台用当前音色把\n"
             "快捷用语和问答库答案提前合成好（会产生少量语音合成费用），现场点了秒播、断网也能播。"
@@ -3985,7 +3956,7 @@ class QuickPhrasePanel(QFrame):
         header.addWidget(self.auto_render_check)
         self.suggest_check = QCheckBox("按问题推荐")
         self.suggest_check.setChecked(bool(settings.get("phrase_suggest", True)))
-        self.suggest_check.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.suggest_check, f"color: {TEXT_DIM};")
         self.suggest_check.setToolTip("评委每问一个问题，用快模型（flash）从快捷用语里挑出最适合这道题的几条，"
                                       "显示在最上面一排（答不上来 / 争取时间时直接点）")
         self.suggest_check.toggled.connect(lambda c: self.settings.set("phrase_suggest", bool(c)))
@@ -4003,7 +3974,7 @@ class QuickPhrasePanel(QFrame):
         self.suggest_layout = QHBoxLayout(self.suggest_box)
         self.suggest_layout.setContentsMargins(0, 0, 0, 0)
         self.suggest_label = QLabel("💡 这题可能用得上：")
-        self.suggest_label.setStyleSheet(f"color: {WARN_ORANGE}; font-weight: 600;")
+        desk_style(self.suggest_label, f"color: {WARN_ORANGE}; font-weight: 600;")
         self.suggest_layout.addWidget(self.suggest_label)
         self._suggest_buttons: list[QPushButton] = []
         self.suggest_box.setVisible(False)
@@ -4011,7 +3982,7 @@ class QuickPhrasePanel(QFrame):
         self.tabs = QTabWidget()
         layout.addWidget(self.tabs, 1)
         self.status_label = QLabel("")
-        self.status_label.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.status_label, f"color: {TEXT_DIM};")
         layout.addWidget(self.status_label)
         self.rebuild()
 
@@ -4075,7 +4046,7 @@ class QuickPhrasePanel(QFrame):
             if button is None or (only_text is not None and phrase.en.strip() != only_text.strip()):
                 continue
             border = "1px solid #2fae74" if ready else "1px dashed #56607a"
-            button.setStyleSheet(
+            desk_style(button,
                 f"QPushButton {{ background: #16233a; border: {border}; color: {TEXT_MAIN};"
                 f" font-size: {self.FONT_PX}px; text-align: left; padding: 4px 10px; }}"
                 "QPushButton:hover { background: #1f3150; }"
@@ -4186,13 +4157,14 @@ class QuickPhrasePanel(QFrame):
         for button in self._suggest_buttons:
             button.deleteLater()
         self._suggest_buttons = []
+        self._desk_suggestions = list(ids)
         by_id = {p.id: p for p in self.phrases}
         chosen = [by_id[i] for i in ids if i in by_id]
         for phrase in chosen:
             label = self._button_text(phrase)
             button = QPushButton(label if len(label) <= 16 else label[:15] + "…")   # 太长就省略，完整内容看悬停
             button.setToolTip(f"{phrase.label()}\n\n{phrase.en}")
-            button.setStyleSheet(
+            desk_style(button,
                 f"QPushButton {{ background: #2a2410; border: 1px solid {WARN_ORANGE}; color: {TEXT_MAIN};"
                 f" font-size: {self.FONT_PX}px; padding: 4px 10px; }}"
                 "QPushButton:hover { background: #3a3216; }")
@@ -4255,11 +4227,11 @@ class PhraseRecordDialog(QDialog):
         layout.addLayout(row)
         self.script_label = QLabel("")
         self.script_label.setWordWrap(True)
-        self.script_label.setStyleSheet(f"font-size: 18px; color: {TEXT_MAIN}; padding: 8px;")
+        desk_style(self.script_label, f"font-size: 18px; color: {TEXT_MAIN}; padding: 8px;")
         layout.addWidget(self.script_label, 1)
         self.state_label = QLabel("点「开始录音」，照着上面的英文读一遍，读完点「停止」。首尾的空白会自动剪掉。")
         self.state_label.setWordWrap(True)
-        self.state_label.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.state_label, f"color: {TEXT_DIM};")
         layout.addWidget(self.state_label)
         buttons = QHBoxLayout()
         self.record_button = QPushButton("● 开始录音")
@@ -4433,7 +4405,7 @@ class QuickPhraseDialog(QDialog):
             "勾选「常用」的会出现在助答弹窗底部，一键可点。保存后会在后台用你的音色预渲染。"
         )
         tip.setWordWrap(True)
-        tip.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(tip, f"color: {TEXT_DIM};")
         layout.addWidget(tip)
         self.table = QTableWidget(0, len(self.COLUMNS))
         self.table.setHorizontalHeaderLabels(self.COLUMNS)
@@ -4463,7 +4435,7 @@ class QuickPhraseDialog(QDialog):
         row.addWidget(reset_button)
         row.addStretch(1)
         self.status_label = QLabel("")
-        self.status_label.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.status_label, f"color: {TEXT_DIM};")
         row.addWidget(self.status_label)
         save_button = QPushButton("保存")
         save_button.setObjectName("primaryButton")
@@ -4793,7 +4765,7 @@ class QaBankDialog(QDialog):
         detail_layout = QVBoxLayout(detail)
         detail_layout.setContentsMargins(0, 6, 0, 0)
         self.detail_title = QLabel("选中上面一条，在这里看完整的中英问答，可以直接改")
-        self.detail_title.setStyleSheet(f"color: {QA_ACCENT}; font-weight: 600;")
+        desk_style(self.detail_title, f"color: {QA_ACCENT}; font-weight: 600;")
         detail_layout.addWidget(self.detail_title)
         self.q_en_edit = AnswerEditor()
         self.q_zh_edit = AnswerEditor()
@@ -4814,7 +4786,7 @@ class QaBankDialog(QDialog):
                 box_layout.setContentsMargins(0, 0, 0, 0)
                 box_layout.setSpacing(2)
                 label = QLabel(caption)
-                label.setStyleSheet(f"color: {TEXT_DIM};")
+                desk_style(label, f"color: {TEXT_DIM};")
                 box_layout.addWidget(label)
                 box_layout.addWidget(editor, 1)
                 column.addWidget(box)
@@ -4827,7 +4799,7 @@ class QaBankDialog(QDialog):
         detail_layout.addWidget(self.detail_split, 1)
         self.note_label = QLabel("")
         self.note_label.setWordWrap(True)
-        self.note_label.setStyleSheet(f"color: {ERR_RED};")
+        desk_style(self.note_label, f"color: {ERR_RED};")
         detail_layout.addWidget(self.note_label)
         actions = QHBoxLayout()
         self.en_to_zh_button = QPushButton("按英文回答改中文 →")
@@ -4838,7 +4810,7 @@ class QaBankDialog(QDialog):
         actions.addWidget(self.zh_to_en_button)
         actions.addStretch(1)
         self.detail_status = QLabel("")
-        self.detail_status.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.detail_status, f"color: {TEXT_DIM};")
         self.detail_status.setWordWrap(True)
         actions.addWidget(self.detail_status, 2)
         self.to_panel_button = QPushButton("放到助答面板")
@@ -4857,7 +4829,7 @@ class QaBankDialog(QDialog):
         # 本条的声音：试听 / 渲染 / 换语气 / 删除
         audio_row = QHBoxLayout()
         self.audio_label = QLabel("本地音频：—")
-        self.audio_label.setStyleSheet(f"color: {QA_ACCENT};")
+        desk_style(self.audio_label, f"color: {QA_ACCENT};")
         audio_row.addWidget(self.audio_label, 1)
         self.preview_button = QPushButton("▶ 试听")
         self.preview_button.setToolTip("只在你自己的耳机/音箱里放（监听设备），不会传给 Teams / 评委")
@@ -4895,7 +4867,7 @@ class QaBankDialog(QDialog):
             "表头之间、上下两块之间、中英文之间的分隔线都可以拖动。改了英文回答后旧声音自动删掉，点「保存并渲染」重新生成。\n"
             "「导入问答文件」认本程序的 JSON 或 Q:/A:/ZH: 文本；其他格式用「导入其他 AI 的问答」。问答库只存在本机，不会上传。"
         )
-        hint.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(hint, f"color: {TEXT_DIM};")
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
@@ -4912,9 +4884,9 @@ class QaBankDialog(QDialog):
 
     # ------------------------------------------------------------ 外观
     def _apply_font(self, px: int) -> None:
-        self.setStyleSheet(f"QWidget {{ font-size: {px}px; }}")
+        desk_style(self, f"QWidget {{ font-size: {px}px; }}")
         for editor in (self.q_en_edit, self.q_zh_edit, self.a_en_edit, self.a_zh_edit):
-            editor.setStyleSheet(f"QPlainTextEdit {{ font-size: {px + 1}px; padding: 4px; }}")
+            desk_style(editor, f"QPlainTextEdit {{ font-size: {px + 1}px; padding: 4px; }}")
         self.table.resizeRowsToContents()
 
     # ------------------------------------------------------------ 表格
@@ -4972,7 +4944,7 @@ class QaBankDialog(QDialog):
 
     def _on_double_click(self, row: int, _col: int) -> None:
         self.to_panel_button.setText("放到助答面板")
-        self.to_panel_button.setStyleSheet("")
+        desk_style(self.to_panel_button, "")
         if not 0 <= row < len(self.panel.bank):
             self.detail_status.setText("请先选中一条问答")
             return
@@ -4981,15 +4953,15 @@ class QaBankDialog(QDialog):
             self.panel.show_bank_entry(entry)
         except Exception as exc:  # noqa: BLE001
             self.detail_status.setText(f"放入助答面板失败：{exc}")
-            self.detail_status.setStyleSheet(f"color: {ERR_RED};")
+            desk_style(self.detail_status, f"color: {ERR_RED};")
             return
         message = f"✓ {entry.id} 已放入助答面板，回到主窗口即可看到；点「朗读」才会播放。"
         if row == self._current_row and self.save_detail_button.text().endswith("*"):
             message += " 当前编辑尚未保存，本次放入的是已保存版本。"
         self.detail_status.setText(message)
-        self.detail_status.setStyleSheet(f"color: {OK_GREEN}; font-weight: bold;")
+        desk_style(self.detail_status, f"color: {OK_GREEN}; font-weight: bold;")
         self.to_panel_button.setText("✓ 已放入助答面板")
-        self.to_panel_button.setStyleSheet(f"QPushButton {{ color: {OK_GREEN}; border: 1px solid {OK_GREEN}; }}")
+        desk_style(self.to_panel_button, f"QPushButton {{ color: {OK_GREEN}; border: 1px solid {OK_GREEN}; }}")
         self.panel.qa_status.emit(message)
 
     # ------------------------------------------------------------ 单条详情
@@ -5030,9 +5002,9 @@ class QaBankDialog(QDialog):
         self.note_label.setText(f"提醒（不会朗读）：{entry.note}" if entry.note else "")
         self.save_detail_button.setText("保存这条")
         self.detail_status.setText("")
-        self.detail_status.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.detail_status, f"color: {TEXT_DIM};")
         self.to_panel_button.setText("放到助答面板")
-        self.to_panel_button.setStyleSheet("")
+        desk_style(self.to_panel_button, "")
         self._set_detail_enabled(True)
         self._update_audio_label()
 
@@ -5040,7 +5012,7 @@ class QaBankDialog(QDialog):
         if not self._loading_detail:
             self.save_detail_button.setText("保存这条 *")
             self.to_panel_button.setText("放到助答面板")
-            self.to_panel_button.setStyleSheet("")
+            desk_style(self.to_panel_button, "")
 
     def save_detail(self, reselect: bool = True) -> QaEntry | None:
         row = self._current_row
@@ -5731,7 +5703,7 @@ class ImportQaDialog(QDialog):
                      "② 点「识别」，大模型整理成一问一答，缺的中文或英文会补上；"
                      "③ 在表格里核对、可以直接改，勾选要的，点「导入所选」。")
         tip.setWordWrap(True)
-        tip.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(tip, f"color: {TEXT_DIM};")
         layout.addWidget(tip)
 
         split = QSplitter(Qt.Vertical)
@@ -5763,7 +5735,7 @@ class ImportQaDialog(QDialog):
         self.stop_button.clicked.connect(lambda: self._cancel.set())
         row.addWidget(self.stop_button)
         self.status_label = QLabel("")
-        self.status_label.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.status_label, f"color: {TEXT_DIM};")
         row.addWidget(self.status_label, 1)
         self.import_button = QPushButton("导入所选到问答库")
         self.import_button.setEnabled(False)
@@ -5777,7 +5749,7 @@ class ImportQaDialog(QDialog):
         self.parsed.connect(self._on_parsed)
         self.progress.connect(self.status_label.setText)
         px = manage_font_px(self.settings)
-        self.setStyleSheet(f"QWidget {{ font-size: {px}px; }}")
+        desk_style(self, f"QWidget {{ font-size: {px}px; }}")
 
     def _make_translator(self):
         return ContextTranslator(
@@ -5939,7 +5911,7 @@ class StudySectionEditor(QFrame):
                  font_px: int = 16) -> None:
         super().__init__()
         self.index = index
-        self.setStyleSheet("QFrame { border: 1px solid #232a3a; border-radius: 8px; }"
+        desk_style(self, "QFrame { border: 1px solid #232a3a; border-radius: 8px; }"
                            "QLabel { border: none; }")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 8, 10, 8)
@@ -5960,7 +5932,7 @@ class StudySectionEditor(QFrame):
         self.zh.setMinimumHeight(150)
         for box in (self.en, self.zh):
             # 字号跟助答面板的 A-/A+ 走，大屏上一样看得清
-            box.setStyleSheet(f"QPlainTextEdit {{ font-size: {font_px}px; padding: 6px; }}")
+            desk_style(box, f"QPlainTextEdit {{ font-size: {font_px}px; padding: 6px; }}")
         boxes.addWidget(self.en, 1)
         boxes.addWidget(self.zh, 1)
         layout.addLayout(boxes)
@@ -6079,13 +6051,13 @@ class StudyDialog(QDialog):
 
         self.status_label = QLabel("")
         self.status_label.setWordWrap(True)
-        self.status_label.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.status_label, f"color: {TEXT_DIM};")
         layout.addWidget(self.status_label)
 
         hint = QLabel("左边英文、右边中文，都可以直接改。改完一边点下面的按钮，让另一边跟着改成一致的意思；"
                       "最后点「保存修改」。现场助答会把这份理解当作事实依据。")
         hint.setWordWrap(True)
-        hint.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(hint, f"color: {TEXT_DIM};")
         layout.addWidget(hint)
 
         self.sections_host = QWidget()
@@ -6132,10 +6104,10 @@ class StudyDialog(QDialog):
         self.save_button.setText("保存修改 *")
 
     def _apply_font(self, px: int, rebuild: bool = True) -> None:
-        self.setStyleSheet(f"QWidget {{ font-size: {px}px; }}")
+        desk_style(self, f"QWidget {{ font-size: {px}px; }}")
         for editor in self.editors:
             for box in (editor.en, editor.zh):
-                box.setStyleSheet(f"QPlainTextEdit {{ font-size: {px + 1}px; padding: 6px; }}")
+                desk_style(box, f"QPlainTextEdit {{ font-size: {px + 1}px; padding: 6px; }}")
 
     def open_import_ai(self) -> None:
         ImportQaDialog(self, self.qa_panel).exec()
@@ -6738,7 +6710,7 @@ class CloneVoiceDialog(QDialog):
         layout.addLayout(channel_row)
         self.channel_note = QLabel("")
         self.channel_note.setWordWrap(True)
-        self.channel_note.setStyleSheet(f"color: {WARN_ORANGE};")
+        desk_style(self.channel_note, f"color: {WARN_ORANGE};")
         layout.addWidget(self.channel_note)
 
         self.oss_group = QFrame(self)
@@ -6780,7 +6752,7 @@ class CloneVoiceDialog(QDialog):
         layout.addLayout(row)
 
         self.sample_label = QLabel("尚未准备样音")
-        self.sample_label.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.sample_label, f"color: {TEXT_DIM};")
         layout.addWidget(self.sample_label)
 
         self.sample_options = QFrame()
@@ -6835,7 +6807,7 @@ class CloneVoiceDialog(QDialog):
             "同一时长的多个模型共用一次转码和一次 OSS 上传。"
         )
         batch_hint.setWordWrap(True)
-        batch_hint.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(batch_hint, f"color: {TEXT_DIM};")
         batch_layout.addWidget(batch_hint)
 
         batch_layout.addWidget(QLabel("要复刻到哪些模型（音色与模型绑定，不能跨模型复用）"))
@@ -6928,7 +6900,7 @@ class CloneVoiceDialog(QDialog):
     # --------------------------------------------------------- OSS 检测
     def _set_oss_status(self, message: str, color: str) -> None:
         self.oss_status_label.setText(message)
-        self.oss_status_label.setStyleSheet(f"color: {color};")
+        desk_style(self.oss_status_label, f"color: {color};")
 
     def _stored_oss_values(self) -> dict[str, str] | None:
         shared = self.settings.shared
@@ -7045,7 +7017,7 @@ class CloneVoiceDialog(QDialog):
         except Exception as exc:
             self._recorder = None
             self.sample_label.setText(f"录音启动失败：{exc}")
-            self.sample_label.setStyleSheet(f"color: {ERR_RED};")
+            desk_style(self.sample_label, f"color: {ERR_RED};")
             return
         self._record_started_at = time.monotonic()
         self.record_button.setText("■ 停止录音")
@@ -7069,7 +7041,7 @@ class CloneVoiceDialog(QDialog):
         self.record_button.setText("● 重新录音")
         if duration < self._minimum_sample_seconds():
             self._clear_sample(f"录音太短（{duration:.1f} 秒），至少需要 {self._minimum_sample_seconds():g} 秒，请重录")
-            self.sample_label.setStyleSheet(f"color: {ERR_RED};")
+            desk_style(self.sample_label, f"color: {ERR_RED};")
             return
         path = Path(tempfile.gettempdir()) / f"defense_voice_sample_{int(time.time())}.wav"
         with wave.open(str(path), "wb") as handle:
@@ -7106,7 +7078,7 @@ class CloneVoiceDialog(QDialog):
             return
         if message or duration < self._minimum_sample_seconds():
             self._clear_sample(message or f"样音至少需要 {self._minimum_sample_seconds():g} 秒，请重录")
-            self.sample_label.setStyleSheet(f"color: {ERR_RED};")
+            desk_style(self.sample_label, f"color: {ERR_RED};")
             return
         self._set_sample(Path(path), duration)
 
@@ -7120,7 +7092,7 @@ class CloneVoiceDialog(QDialog):
         self._sample_seconds = 0.0
         self.clone_button.setEnabled(False)
         self.sample_label.setText(message)
-        self.sample_label.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.sample_label, f"color: {TEXT_DIM};")
         self._update_batch_plan()
 
     def _set_sample(self, path: Path, seconds: float) -> None:
@@ -7134,7 +7106,7 @@ class CloneVoiceDialog(QDialog):
         self.sample_label.setText(
             f"样音已就绪：{seconds:.3f} 秒 · 默认使用前 {self.sample_length_spin.value():.3f} 秒"
         )
-        self.sample_label.setStyleSheet(f"color: {OK_GREEN};")
+        desk_style(self.sample_label, f"color: {OK_GREEN};")
         self.clone_button.setEnabled(True)
         self._update_batch_plan()
 
@@ -7285,7 +7257,7 @@ class CloneVoiceDialog(QDialog):
         tasks, skipped = self._current_batch_tasks()
         if self._sample_seconds <= 0:
             self.batch_plan_label.setText("先录音或选择样音文件，再勾选要复刻的组合。")
-            self.batch_plan_label.setStyleSheet(f"color: {TEXT_DIM};")
+            desk_style(self.batch_plan_label, f"color: {TEXT_DIM};")
             self.batch_button.setEnabled(False)
             return
         lines = [describe_plan(tasks, skipped)]
@@ -7293,7 +7265,7 @@ class CloneVoiceDialog(QDialog):
         # 跳过的组合必须说清楚，否则用户会以为软件默默吞了任务。
         lines.extend(f"  ✗ {item.model} · {item.seconds:g}s —— {item.reason}" for item in skipped)
         self.batch_plan_label.setText("\n".join(lines))
-        self.batch_plan_label.setStyleSheet(f"color: {OK_GREEN if tasks else WARN_ORANGE};")
+        desk_style(self.batch_plan_label, f"color: {OK_GREEN if tasks else WARN_ORANGE};")
         self.batch_button.setEnabled(bool(tasks) and not self._cloning)
         # OSS 只在确实有任务走旧版通道时才要求，全 qwen3 直传就不该拦人。
         self._apply_batch_channel_ui(needs_oss(tasks))
@@ -7773,11 +7745,11 @@ class CloneVoiceDialog(QDialog):
         self._set_result(text, OK_GREEN)
         if message:
             self.result_label.setText(text + f"\n⚠️ {message}")
-            self.result_label.setStyleSheet(f"color: {WARN_ORANGE};")
+            desk_style(self.result_label, f"color: {WARN_ORANGE};")
 
     def _set_result(self, message: str, color: str) -> None:
         self.result_label.setText(message)
-        self.result_label.setStyleSheet(f"color: {color};")
+        desk_style(self.result_label, f"color: {color};")
 
     def closeEvent(self, event) -> None:  # also covers reject via dialog machinery
         if self._recorder is not None and self._recorder.recording:
@@ -7870,7 +7842,7 @@ class UsageBar(QFrame):
     def __init__(self, settings: DefenseSettings, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.settings = settings
-        self.setStyleSheet("UsageBar { border: 1px solid #2a3348; border-radius: 8px; }"
+        desk_style(self, "UsageBar { border: 1px solid #2a3348; border-radius: 8px; }"
                            "QLabel { border: none; }")
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 2, 4, 2)
@@ -7878,9 +7850,9 @@ class UsageBar(QFrame):
         column = QVBoxLayout()
         column.setSpacing(0)
         self.balance_label = QLabel("余额：—")
-        self.balance_label.setStyleSheet(f"color: {OK_GREEN}; font-weight: 600;")
+        desk_style(self.balance_label, f"color: {OK_GREEN}; font-weight: 600;")
         self.session_label = QLabel("本次：0 tokens")
-        self.session_label.setStyleSheet(f"color: {TEXT_DIM}; font-size: 12px;")
+        desk_style(self.session_label, f"color: {TEXT_DIM}; font-size: 12px;")
         column.addWidget(self.balance_label)
         column.addWidget(self.session_label)
         layout.addLayout(column, 1)
@@ -7931,7 +7903,7 @@ class UsageBar(QFrame):
                   " · 查询失败（点消费记录）" if self.last_error else "")
         self.balance_label.setText(balance_summary(snap) + status)
         warning = self.last_error or (snap["balance_now"] is not None and snap["balance_now"] <= 5)
-        self.balance_label.setStyleSheet(f"color: {WARN_ORANGE if warning else OK_GREEN}; font-weight: 600;")
+        desk_style(self.balance_label, f"color: {WARN_ORANGE if warning else OK_GREEN}; font-weight: 600;")
         self.balance_label.setToolTip(self.balance_status(snap))
         self.refresh_button.setEnabled(not self._querying)
         self.refresh_button.setText("查询中…" if self._querying else "刷新余额")
@@ -8020,7 +7992,7 @@ class UsageDialog(QDialog):
         layout = QVBoxLayout(self)
 
         key_box = QFrame()
-        key_box.setStyleSheet("QFrame { border: 1px solid #2a3348; border-radius: 6px; } QLabel { border: none; }")
+        desk_style(key_box, "QFrame { border: 1px solid #2a3348; border-radius: 6px; } QLabel { border: none; }")
         key_layout = QGridLayout(key_box)
         key_layout.addWidget(QLabel("阿里云 AccessKey（查余额和账单用；和 OSS 上传共用同一对）"), 0, 0, 1, 4)
         self.ak_edit = QLineEdit()
@@ -8040,7 +8012,7 @@ class UsageDialog(QDialog):
             "建议在阿里云 RAM 控制台新建一个子账号，只给「AliyunBSSReadOnlyAccess」（只读费用）权限，"
             "用它的 AccessKey，别用主账号的。")
         self.key_hint.setWordWrap(True)
-        self.key_hint.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.key_hint, f"color: {TEXT_DIM};")
         key_layout.addWidget(self.key_hint, 2, 0, 1, 3)
         layout.addWidget(key_box)
 
@@ -8082,7 +8054,7 @@ class UsageDialog(QDialog):
         self.bill_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         bill_layout.addWidget(self.bill_table, 1)
         self.bill_status = QLabel("按产品汇总的应付金额（税前），以阿里云费用中心为准。")
-        self.bill_status.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.bill_status, f"color: {TEXT_DIM};")
         bill_layout.addWidget(self.bill_status)
         tabs.addTab(bill_page, "阿里云每月账单")
         layout.addWidget(tabs, 1)
@@ -8192,11 +8164,11 @@ class TermDedupeDialog(QDialog):
         self._position = 0
         layout = QVBoxLayout(self)
         self.progress_label = QLabel("")
-        self.progress_label.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.progress_label, f"color: {TEXT_DIM};")
         layout.addWidget(self.progress_label)
         self.reason_label = QLabel("")
         self.reason_label.setWordWrap(True)
-        self.reason_label.setStyleSheet(f"color: {WARN_ORANGE}; font-weight: 600;")
+        desk_style(self.reason_label, f"color: {WARN_ORANGE}; font-weight: 600;")
         layout.addWidget(self.reason_label)
         self.table = QTableWidget(0, 3)
         self.table.setHorizontalHeaderLabels(["保留", "中文说法（可改）", "英文写法（可改）"])
@@ -8208,7 +8180,7 @@ class TermDedupeDialog(QDialog):
         layout.addWidget(self.table, 1)
         self.hint_label = QLabel("")
         self.hint_label.setWordWrap(True)
-        self.hint_label.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.hint_label, f"color: {TEXT_DIM};")
         layout.addWidget(self.hint_label)
         row = QHBoxLayout()
         self.apply_button = QPushButton("按勾选处理这组")
@@ -8360,7 +8332,7 @@ class QaDedupeDialog(QDialog):
         top.addWidget(self.verify_button)
         layout.addLayout(top)
         self.pair_label = QLabel("")
-        self.pair_label.setStyleSheet(f"color: {WARN_ORANGE}; font-weight: 600;")
+        desk_style(self.pair_label, f"color: {WARN_ORANGE}; font-weight: 600;")
         layout.addWidget(self.pair_label)
         columns = QSplitter(Qt.Horizontal)
         self.left_view = QTextBrowser()
@@ -8386,7 +8358,7 @@ class QaDedupeDialog(QDialog):
         layout.addLayout(row)
         bottom = QHBoxLayout()
         self.progress_label = QLabel("")
-        self.progress_label.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.progress_label, f"color: {TEXT_DIM};")
         bottom.addWidget(self.progress_label, 1)
         cancel = QPushButton("取消（什么都不改）")
         cancel.clicked.connect(self.reject)
@@ -8609,11 +8581,11 @@ class GlossaryDialog(QDialog):
 
         # ---- 自动生成 ----
         gen_box = QFrame()
-        gen_box.setStyleSheet("QFrame { border: 1px solid #2a3348; border-radius: 6px; }"
+        desk_style(gen_box, "QFrame { border: 1px solid #2a3348; border-radius: 6px; }"
                               "QLabel, QCheckBox { border: none; }")
         gen_layout = QVBoxLayout(gen_box)
         gen_title = QLabel("🤖 从论文和答辩 PPT 自动找出全部术语")
-        gen_title.setStyleSheet(f"color: {QA_ACCENT}; font-weight: 600;")
+        desk_style(gen_title, f"color: {QA_ACCENT}; font-weight: 600;")
         gen_layout.addWidget(gen_title)
         source_row = QHBoxLayout()
         self.use_thesis_check = QCheckBox("")
@@ -8624,7 +8596,7 @@ class GlossaryDialog(QDialog):
         self.pick_files_button.clicked.connect(self._pick_files)
         source_row.addWidget(self.pick_files_button)
         self.files_label = QLabel("")
-        self.files_label.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.files_label, f"color: {TEXT_DIM};")
         source_row.addWidget(self.files_label, 1)
         gen_layout.addLayout(source_row)
         run_row = QHBoxLayout()
@@ -8645,7 +8617,7 @@ class GlossaryDialog(QDialog):
         gen_layout.addLayout(run_row)
         self.gen_status = QLabel("生成完先给你核对，确认后才加入；已有的术语不会被改，除非你勾选了「改成新写法」。")
         self.gen_status.setWordWrap(True)
-        self.gen_status.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.gen_status, f"color: {TEXT_DIM};")
         gen_layout.addWidget(self.gen_status)
         layout.addWidget(gen_box)
 
@@ -8696,7 +8668,7 @@ class GlossaryDialog(QDialog):
             buttons.addWidget(button)
         buttons.addStretch(1)
         self.count_label = QLabel("")
-        self.count_label.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.count_label, f"color: {TEXT_DIM};")
         buttons.addWidget(self.count_label)
         self.save_button = QPushButton("保存")
         self.save_button.setObjectName("primaryButton")
@@ -9193,7 +9165,7 @@ class VoiceLibraryDialog(QDialog):
         layout.addLayout(row)
         self.status_label = QLabel("")
         self.status_label.setWordWrap(True)
-        self.status_label.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.status_label, f"color: {TEXT_DIM};")
         layout.addWidget(self.status_label)
         self.relay = _VoiceDeleteRelay()
         self.relay.done.connect(self._on_remote_deleted)
@@ -9330,12 +9302,12 @@ class VoiceLibraryDialog(QDialog):
     def _on_remote_deleted(self, voice_id, error: str) -> None:
         if error:
             self.status_label.setText(f"{voice_id} 在阿里云上没删成：{error}（本机音色库里保留，免得找不回来）")
-            self.status_label.setStyleSheet(f"color: {ERR_RED};")
+            desk_style(self.status_label, f"color: {ERR_RED};")
             return
         notes = self._remove_local({voice_id})
         self.refresh()
         self.status_label.setText(f"已彻底删除 {voice_id}。" + " ".join(notes))
-        self.status_label.setStyleSheet(f"color: {OK_GREEN};")
+        desk_style(self.status_label, f"color: {OK_GREEN};")
 
     def _confirm(self, text: str) -> bool:   # 单独成方法：测试里替换掉
         return QMessageBox.question(self, "删除音色", text) == QMessageBox.Yes
@@ -9432,7 +9404,7 @@ class SettingsDialog(QDialog):
         def voice_frame(title: str, subtitle: str, color: str, background: str):
             frame = QFrame()
             frame.setObjectName("voiceFrame")
-            frame.setStyleSheet(
+            desk_style(frame,
                 f"QFrame#voiceFrame {{ background: {background}; border: 1px solid {color}; border-radius: 8px; }}"
                 "QFrame#voiceFrame QLabel { background: transparent; border: none; }")
             box = QVBoxLayout(frame)
@@ -9605,7 +9577,7 @@ class SettingsDialog(QDialog):
             "默认关闭。开启等于让软件替你多说一个词；字幕会照实显示它，朗读前你能看到。"
         )
         filler_note.setWordWrap(True)
-        filler_note.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(filler_note, f"color: {TEXT_DIM};")
         left_form.addRow("", filler_note)
 
         # ---- 像真人的小失误：偶尔卡壳 / 重读 / 说半句重来（单独开关，默认关）----
@@ -9628,7 +9600,7 @@ class SettingsDialog(QDialog):
             "已有音频不会自动变；改变提前渲染选项后，需重做相应条目才会生效。"
         )
         humanize_note.setWordWrap(True)
-        humanize_note.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(humanize_note, f"color: {TEXT_DIM};")
         left_form.addRow("", humanize_note)
 
         self.translation_style_combo = NoWheelComboBox()
@@ -9650,7 +9622,7 @@ class SettingsDialog(QDialog):
             "真实吸气声由模型决定，无法保证每次都有。"
         )
         style_note.setWordWrap(True)
-        style_note.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(style_note, f"color: {TEXT_DIM};")
         left_form.addRow("", style_note)
 
         self.tts_model_combo.currentIndexChanged.connect(self._update_ssml_support)
@@ -9679,7 +9651,7 @@ class SettingsDialog(QDialog):
         left_form.addRow("背景音量", volume_row)
         self.ambience_preview_label = QLabel("")
         self.ambience_preview_label.setWordWrap(True)
-        self.ambience_preview_label.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.ambience_preview_label, f"color: {TEXT_DIM};")
         left_form.addRow("", self.ambience_preview_label)
         self._ambience_preview_stop = threading.Event()
         self._ambience_previewing = False
@@ -9693,7 +9665,7 @@ class SettingsDialog(QDialog):
             "会议软件强降噪时可能听不见背景声。"
         )
         ambience_note.setWordWrap(True)
-        ambience_note.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(ambience_note, f"color: {TEXT_DIM};")
         left_form.addRow("", ambience_note)
         self.speech_mode_combo = NoWheelComboBox()
         self.speech_mode_combo.addItem("自然度优先 · 完整翻译 + 音频缓冲", "natural")
@@ -9739,7 +9711,7 @@ class SettingsDialog(QDialog):
         mode_note = QLabel("自然模式：译文第一句好了就开口（可关）；断句停顿按下面「静音判定」的设置（最低 400 ms）。"
                            "Qwen VC 不支持语气指令，语速/音调先保持 1.0。")
         mode_note.setWordWrap(True)
-        mode_note.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(mode_note, f"color: {TEXT_DIM};")
         left_form.addRow("", mode_note)
 
         self.output_dir_edit = QLineEdit(str(settings.get("output_directory", "")))
@@ -10064,16 +10036,16 @@ class SettingsDialog(QDialog):
         self.ambience_preview_button.setEnabled(mode != "off")
         if mode == "off":
             self.ambience_volume_label.setText("（已关闭）")
-            self.ambience_volume_label.setStyleSheet(f"color: {TEXT_DIM};")
+            desk_style(self.ambience_volume_label, f"color: {TEXT_DIM};")
             return
         level = ambience_level_db(mode, volume)
         default = "（场景默认）" if volume == AMBIENCE_VOLUME_DEFAULT else ""
         if ambience_at_cap(mode, volume):
             self.ambience_volume_label.setText(f"{volume}%  约 {level:.0f} dB · 已到上限，再大会影响评委听清")
-            self.ambience_volume_label.setStyleSheet(f"color: {WARN_ORANGE};")
+            desk_style(self.ambience_volume_label, f"color: {WARN_ORANGE};")
         else:
             self.ambience_volume_label.setText(f"{volume}%{default}  约 {level:.0f} dB（上限 {AMBIENCE_MAX_DB:.0f} dB）")
-            self.ambience_volume_label.setStyleSheet(f"color: {TEXT_DIM};")
+            desk_style(self.ambience_volume_label, f"color: {TEXT_DIM};")
 
     def _reference_voice(self, seconds: float = 5.0) -> bytes:
         """找一句你渲染过的声音（讲稿 / 预案，最近的那句）叠在背景上，才听得出背景和人声的真实比例。"""
@@ -10132,7 +10104,7 @@ class SettingsDialog(QDialog):
             + ("背景 + 你渲染过的一句话，听的是两者的真实比例。" if with_voice else
                "只有背景——本来就很轻（比说话低 20 dB 以上），戴耳机、把音量调大一点听；"
                "讲稿台或问答库渲染过一句之后，这里会叠上你的声音一起放。"))
-        self.ambience_preview_label.setStyleSheet(f"color: {OK_GREEN};")
+        desk_style(self.ambience_preview_label, f"color: {OK_GREEN};")
         relay = self.ambience_preview_done
         factory = getattr(self, "ambience_player_factory", None) or (
             lambda: MultiOutputPlayer([device], SPEECH_SAMPLE_RATE))
@@ -10165,10 +10137,10 @@ class SettingsDialog(QDialog):
         self.ambience_preview_button.setText("▶ 试听 6 秒")
         if error:
             self.ambience_preview_label.setText(f"试听没放出来：{error}。检查「声卡」页的试听设备（选你的耳机或音箱）。")
-            self.ambience_preview_label.setStyleSheet(f"color: {ERR_RED};")
+            desk_style(self.ambience_preview_label, f"color: {ERR_RED};")
         else:
             self.ambience_preview_label.setText("试听结束。正式答辩时这层背景会一直在，别人说话时也不会停。")
-            self.ambience_preview_label.setStyleSheet(f"color: {TEXT_DIM};")
+            desk_style(self.ambience_preview_label, f"color: {TEXT_DIM};")
 
     def _test_monitor_device(self) -> None:
         if self._device_testing:
@@ -10549,7 +10521,7 @@ class SettingsDialog(QDialog):
             self.cable_lock_button.setText("🔒 无虚拟声卡")
             self.cable_lock_button.setEnabled(False)
             self.cable_note.setText("❌ 未检测到 CABLE Input：请安装 VB-CABLE 驱动并重启 Windows")
-            self.cable_note.setStyleSheet(f"color: {ERR_RED};")
+            desk_style(self.cable_note, f"color: {ERR_RED};")
             return None
         if not self.cable_lock_button.isEnabled():
             # 之前没检测到虚拟声卡、现在有了：恢复锁定
@@ -10565,21 +10537,21 @@ class SettingsDialog(QDialog):
     def _apply_cable_lock_state(self, combo: QComboBox) -> None:
         if self.cable_locked:
             combo.setEnabled(False)
-            combo.setStyleSheet("QComboBox { color: #ffd400; font-weight: 600; }")
+            desk_style(combo, "QComboBox { color: #ffd400; font-weight: 600; }")
             self.cable_lock_button.setText("🔒 已锁定")
             self.cable_lock_button.setToolTip("当前已锁定，点击解锁手动选择")
             name = self.cable_combo.currentText()
             self.cable_note.setText(f"✅ 已锁定：{name}（所有合成的英文都从这里送进会议）"
                                     if "cable" in name.lower() else
                                     f"✅ 已锁定：{name}（注意：不是 CABLE 虚拟声卡，会议里可能听不到）")
-            self.cable_note.setStyleSheet(f"color: {OK_GREEN};")
+            desk_style(self.cable_note, f"color: {OK_GREEN};")
         else:
             combo.setEnabled(True)
-            combo.setStyleSheet("")
+            desk_style(combo, "")
             self.cable_lock_button.setText("🔓 已解锁")
             self.cable_lock_button.setToolTip("当前已解锁，点击重新锁定虚拟声卡")
             self.cable_note.setText("⚠️ 已解锁手动选择（高级用途；正常情况请重新锁定）")
-            self.cable_note.setStyleSheet(f"color: {WARN_ORANGE};")
+            desk_style(self.cable_note, f"color: {WARN_ORANGE};")
 
     def _toggle_cable_lock(self) -> None:
         """解锁 → 随便选；再点锁定 → 锁住你刚选的那个（不再跳回第一个 CABLE Input）。"""
@@ -10610,11 +10582,11 @@ class SettingsDialog(QDialog):
             meeting = spool.stat().st_size if spool.is_file() else 0
         except OSError as exc:
             self.cache_usage_label.setText(f"读取缓存用量失败：{exc}")
-            self.cache_usage_label.setStyleSheet(f"color: {WARN_ORANGE};")
+            desk_style(self.cache_usage_label, f"color: {WARN_ORANGE};")
             return
         if not stats["enabled"]:
             self.cache_usage_label.setText("缓存目录不可写，本机已停用语音缓存（不影响答辩，只是重播会重新合成）")
-            self.cache_usage_label.setStyleSheet(f"color: {WARN_ORANGE};")
+            desk_style(self.cache_usage_label, f"color: {WARN_ORANGE};")
             return
         parts = [
             f"实时翻译 {self._format_mb(stats['auto_bytes'])}（{stats['auto_count']} 条）",
@@ -10632,7 +10604,7 @@ class SettingsDialog(QDialog):
             text += f"\n⚠️ {stats['last_skip']}"
             color = ERR_RED
         self.cache_usage_label.setText(text)
-        self.cache_usage_label.setStyleSheet(f"color: {color};")
+        desk_style(self.cache_usage_label, f"color: {color};")
 
     def _clear_cache_clicked(self) -> None:
         view = self._cache_view()
@@ -10671,13 +10643,13 @@ class SettingsDialog(QDialog):
     def _build_channel_box(self) -> QWidget:
         box = QFrame()
         box.setObjectName("channelBox")
-        box.setStyleSheet("QFrame#channelBox { border: 1px solid #3d4a63; border-radius: 8px; }"
+        desk_style(box, "QFrame#channelBox { border: 1px solid #3d4a63; border-radius: 8px; }"
                           "QFrame#channelBox QLabel, QFrame#channelBox QCheckBox { border: none; }")
         layout = QVBoxLayout(box)
         layout.setContentsMargins(12, 8, 12, 10)
         self.channel_summary_label = QLabel("")
         self.channel_summary_label.setWordWrap(True)
-        self.channel_summary_label.setStyleSheet(f"color: {QA_ACCENT}; font-weight: 600;")
+        desk_style(self.channel_summary_label, f"color: {QA_ACCENT}; font-weight: 600;")
         layout.addWidget(self.channel_summary_label)
         self.backup_check = QCheckBox("开启第二通道：实时翻译、问答库匹配、生成回答这三类请求同时（或稍后）发给第二个入口，谁先出字用谁")
         self.backup_check.setChecked(bool(self.settings.get("backup_channel_enabled", False)))
@@ -10764,7 +10736,7 @@ class SettingsDialog(QDialog):
             "没有杭州 / 上海。第一通道固定北京（识别、合成、复刻都在北京）。第二通道推荐「北京 · 公共入口」：同一个 Key，换一条线路；"
             "选别的地域要在那边单独开通并建 Key，模型也可能不一样。")
         note.setWordWrap(True)
-        note.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(note, f"color: {TEXT_DIM};")
         layout.addWidget(note)
         for widget in (self.backup_check, self.backup_asr_check, self.backup_tts_check):
             widget.toggled.connect(lambda _c: self._update_channel_ui())
@@ -10826,7 +10798,7 @@ class SettingsDialog(QDialog):
         ]
         self.channel_test_button.setEnabled(False)
         self.channel_test_label.setText("正在测试…")
-        self.channel_test_label.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.channel_test_label, f"color: {TEXT_DIM};")
         relay = self.channel_test_done
         proxy, proxy_mode = self.settings.ws_proxy, self.settings.proxy_mode
         runner = getattr(self, "channel_test_runner", None)
@@ -10872,7 +10844,7 @@ class SettingsDialog(QDialog):
     def _on_channel_test_done(self, text: str) -> None:
         self.channel_test_button.setEnabled(self.backup_check.isChecked())
         self.channel_test_label.setText(text)
-        self.channel_test_label.setStyleSheet(f"color: {ERR_RED if '❌' in text else OK_GREEN};")
+        desk_style(self.channel_test_label, f"color: {ERR_RED if '❌' in text else OK_GREEN};")
 
     def _open_voice_library(self) -> None:
         dialog = VoiceLibraryDialog(self, self.settings)
@@ -10957,24 +10929,24 @@ class SettingsDialog(QDialog):
         data = self.prerender_voice_combo.currentData() or ("", "")
         if not model:
             self.prerender_hint.setText("讲稿台 / 问答库 / 快捷用语会用上面「现场发声」的模型和音色。")
-            self.prerender_hint.setStyleSheet(f"color: {TEXT_DIM};")
+            desk_style(self.prerender_hint, f"color: {TEXT_DIM};")
         elif not data[1]:
             self.prerender_hint.setText(f"❌ 没有绑定 {model} 的音色：提前渲染会失败。换一个模型，或用这个模型复刻一个音色。")
-            self.prerender_hint.setStyleSheet(f"color: {ERR_RED};")
+            desk_style(self.prerender_hint, f"color: {ERR_RED};")
         else:
             self.prerender_hint.setText(f"✅ 提前渲染用 {model} + 这个音色（和现场发声分开，讲稿台里也能快速换）。")
-            self.prerender_hint.setStyleSheet(f"color: {OK_GREEN};")
+            desk_style(self.prerender_hint, f"color: {OK_GREEN};")
 
     def _update_voice_hint(self) -> None:
         voice = self._current_voice_id()
         model = str(self.tts_model_combo.currentData())
         if model == "qwen-audio-3.1-tts-next":
             self.voice_hint.setText("Next 每次读取下方参考录音；现有 voice_id 不能用于这个模型。音频生成是非流式，建议先预渲染讲稿。")
-            self.voice_hint.setStyleSheet(f"color: {WARN_ORANGE};")
+            desk_style(self.voice_hint, f"color: {WARN_ORANGE};")
             return
         if not voice:
             self.voice_hint.setText("尚未填写音色：点右侧「一键克隆音色」创建，或从音色库选择后保存。")
-            self.voice_hint.setStyleSheet(f"color: {WARN_ORANGE};")
+            desk_style(self.voice_hint, f"color: {WARN_ORANGE};")
             return
         entries = self.settings.get("voice_library", [])
         bound = None
@@ -10987,7 +10959,7 @@ class SettingsDialog(QDialog):
             self.voice_hint.setText(
                 f"音色 {voice} 的绑定模型未知（控制台复刻的？）。确保它与 {model} 完全匹配，否则合成可能报错。"
             )
-            self.voice_hint.setStyleSheet(f"color: {TEXT_DIM};")
+            desk_style(self.voice_hint, f"color: {TEXT_DIM};")
             return
         bound_model = str(bound.get("target_model", ""))
         if bound_model != model:
@@ -10999,10 +10971,10 @@ class SettingsDialog(QDialog):
             self.voice_hint.setText(
                 f"⚠️ 音色绑定的是 {bound_model}，与当前 TTS 模型 {model} 不是同一绑定模型。{suffix}"
             )
-            self.voice_hint.setStyleSheet(f"color: {ERR_RED};")
+            desk_style(self.voice_hint, f"color: {ERR_RED};")
         else:
             self.voice_hint.setText(f"✅ 音色与模型匹配（{bound_model}）。")
-            self.voice_hint.setStyleSheet(f"color: {OK_GREEN};")
+            desk_style(self.voice_hint, f"color: {OK_GREEN};")
 
     def _on_tts_model_changed(self) -> None:
         """换模型时自动跟上对应音色。
@@ -11020,7 +10992,7 @@ class SettingsDialog(QDialog):
         self._update_voice_hint()
         if switched:
             self.voice_hint.setText(f"已自动切换到绑定 {model} 的音色：{switched}")
-            self.voice_hint.setStyleSheet(f"color: {OK_GREEN};")
+            desk_style(self.voice_hint, f"color: {OK_GREEN};")
 
     def _update_reference_audio_ui(self) -> None:
         visible = str(self.tts_model_combo.currentData() or "") == "qwen-audio-3.1-tts-next"
@@ -11078,21 +11050,21 @@ class SettingsDialog(QDialog):
         workspace = self.workspace_edit.text().strip()
         if workspace:
             self.workspace_hint.setText(f"✅ 已填写：{workspace}")
-            self.workspace_hint.setStyleSheet(f"color: {OK_GREEN};")
+            desk_style(self.workspace_hint, f"color: {OK_GREEN};")
         else:
             self.workspace_hint.setText("❌ 未填写：形如 llm-xxxxxxxx 的业务空间 ID")
-            self.workspace_hint.setStyleSheet(f"color: {ERR_RED};")
+            desk_style(self.workspace_hint, f"color: {ERR_RED};")
         typed = self.api_key_edit.text().strip()
         saved = bool(self.settings.get_api_key())
         if typed:
             self.api_key_hint.setText("✅ 已输入新 Key，点下方「保存」后写入 Windows 凭据管理器")
-            self.api_key_hint.setStyleSheet(f"color: {WARN_ORANGE};")
+            desk_style(self.api_key_hint, f"color: {WARN_ORANGE};")
         elif saved:
             self.api_key_hint.setText("✅ API Key 已保存在 Windows 凭据管理器，无需重复输入")
-            self.api_key_hint.setStyleSheet(f"color: {OK_GREEN};")
+            desk_style(self.api_key_hint, f"color: {OK_GREEN};")
         else:
             self.api_key_hint.setText("❌ 尚未设置 API Key：粘贴百炼 API Key 后点「保存」")
-            self.api_key_hint.setStyleSheet(f"color: {ERR_RED};")
+            desk_style(self.api_key_hint, f"color: {ERR_RED};")
 
     def _toggle_loopback_lock(self) -> None:
         if not self.loopback_locked:
@@ -11121,12 +11093,12 @@ class SettingsDialog(QDialog):
             self.instruction_note.setText(
                 "该模型支持自然语言语气控制。预设只改变发声风格，不修改译文；自定义内容会原样发送。"
             )
-            self.instruction_note.setStyleSheet(f"color: {OK_GREEN};")
+            desk_style(self.instruction_note, f"color: {OK_GREEN};")
         else:
             self.instruction_note.setText(
                 "当前模型不支持本工具的语气指令，已保存的内容会保留但不会发送。"
             )
-            self.instruction_note.setStyleSheet(f"color: {TEXT_DIM};")
+            desk_style(self.instruction_note, f"color: {TEXT_DIM};")
 
     def _update_ssml_support(self, _index: int = -1) -> None:
         model = str(self.tts_model_combo.currentData() or "")
@@ -11136,13 +11108,13 @@ class SettingsDialog(QDialog):
             self.sentence_break_note.setText(
                 "该模型支持 SSML，可以显式控制句间换气。0 ms 保持原有行为。"
             )
-            self.sentence_break_note.setStyleSheet(f"color: {OK_GREEN};")
+            desk_style(self.sentence_break_note, f"color: {OK_GREEN};")
         else:
             # 不清零已保存的值：换回支持的模型时设置还在。
             self.sentence_break_note.setText(
                 "当前模型不支持 SSML，句间换气不会生效（设置值会保留）。句子韵律仍由模型按标点决定。"
             )
-            self.sentence_break_note.setStyleSheet(f"color: {TEXT_DIM};")
+            desk_style(self.sentence_break_note, f"color: {TEXT_DIM};")
 
     def _update_capability_label(self, _index: int = -1) -> None:
         """一行显示当前模型支持什么。只讲能力，不讲开关状态。"""
@@ -11185,11 +11157,11 @@ class SettingsDialog(QDialog):
     def _apply_device_lock_state(combo: QComboBox, button: QPushButton, locked: bool, label: str) -> None:
         combo.setEnabled(not locked)
         if locked:
-            combo.setStyleSheet("QComboBox { color: #ffd400; font-weight: 600; }")
+            desk_style(combo, "QComboBox { color: #ffd400; font-weight: 600; }")
             button.setText("🔒 已锁定")
             button.setToolTip(f"当前已锁定，点击解锁更换{label}")
         else:
-            combo.setStyleSheet("")
+            desk_style(combo, "")
             button.setText("🔓 已解锁")
             button.setToolTip(f"当前已解锁，选择{label}后点击重新锁定")
 
@@ -11224,20 +11196,20 @@ class SettingsDialog(QDialog):
                         self.loopback_locked_index = self.loopback_combo.currentData()
                         break
             self.loopback_combo.setEnabled(False)
-            self.loopback_combo.setStyleSheet("QComboBox { color: #ffd400; font-weight: 600; }")
+            desk_style(self.loopback_combo, "QComboBox { color: #ffd400; font-weight: 600; }")
             self.loopback_lock_button.setText("🔒 已锁定")
             self.loopback_lock_button.setToolTip("当前已锁定，点击解锁手动选择")
             self.loopback_note.setText(
                 f"✅ 已锁定实际监听设备：{self.loopback_combo.currentText() or '（开始答辩后自动标出）'}"
             )
-            self.loopback_note.setStyleSheet(f"color: {OK_GREEN};")
+            desk_style(self.loopback_note, f"color: {OK_GREEN};")
         else:
             self.loopback_combo.setEnabled(True)
-            self.loopback_combo.setStyleSheet("")
+            desk_style(self.loopback_combo, "")
             self.loopback_lock_button.setText("🔓 已解锁")
             self.loopback_lock_button.setToolTip("当前已解锁，点击重新锁定")
             self.loopback_note.setText("⚠️ 已解锁手动选择；微信/Teams 的声音从哪个设备播出就选哪个")
-            self.loopback_note.setStyleSheet(f"color: {WARN_ORANGE};")
+            desk_style(self.loopback_note, f"color: {WARN_ORANGE};")
 
     def _hotkey_combo(self, key: str, fallback: str) -> QComboBox:
         combo = NoWheelComboBox()
@@ -11714,13 +11686,17 @@ class ScriptDeskPanel(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
 
+        edit_controls = QWidget()
+        edit = QVBoxLayout(edit_controls)
+        edit.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(edit_controls)
         hint = QLabel(
-            "讲稿按换行分段，**一段 = 一页 PPT**。切分后先点「渲染全部」，"
+            "讲稿按换行分段，一段对应一页 PPT。切分后先点「渲染全部」，"
             "现场就只读本地音频，不依赖网络。讲稿和渲染好的声音都存在本机，下次打开还在。"
         )
         hint.setWordWrap(True)
-        hint.setStyleSheet(f"color: {TEXT_DIM};")
-        outer.addWidget(hint)
+        desk_style(hint, f"color: {TEXT_DIM};")
+        edit.addWidget(hint)
 
         voice_row = QHBoxLayout()
         voice_row.addWidget(QLabel("渲染音色"))
@@ -11760,7 +11736,7 @@ class ScriptDeskPanel(QWidget):
         self.paragraph_gap_combo.currentIndexChanged.connect(lambda _i: self._rebuild_timeline())
         voice_row.addWidget(self.paragraph_gap_combo)
         voice_row.addStretch(1)
-        outer.addLayout(voice_row)
+        edit.addLayout(voice_row)
 
         style_row = QHBoxLayout()
         style_row.addWidget(QLabel("语气"))
@@ -11792,11 +11768,11 @@ class ScriptDeskPanel(QWidget):
         self.render_unit_combo.activated.connect(self._on_render_unit_chosen)
         style_row.addWidget(self.render_unit_combo, 1)
         style_row.addStretch(1)
-        outer.addLayout(style_row)
+        edit.addLayout(style_row)
         self.voice_params_label = QLabel("")
         self.voice_params_label.setWordWrap(True)
-        self.voice_params_label.setStyleSheet(f"color: {TEXT_DIM};")
-        outer.addWidget(self.voice_params_label)
+        desk_style(self.voice_params_label, f"color: {TEXT_DIM};")
+        edit.addWidget(self.voice_params_label)
         self.reload_voice_options()
 
         columns = QSplitter(Qt.Horizontal)
@@ -11853,7 +11829,7 @@ class ScriptDeskPanel(QWidget):
         paragraph_header.addWidget(paragraph_title, 1)
         self.timing_label = QLabel("总时长 00:00\n当前位置 00:00 · 剩余 00:00")
         self.timing_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.timing_label.setStyleSheet(f"color: {OK_GREEN}; font-weight: bold;")
+        desk_style(self.timing_label, f"color: {OK_GREEN}; font-weight: bold;")
         self.timing_label.setToolTip(
             "按本地真实音频计算，包含实际插入的句间、段间停顿。\n"
             "当前位置是全稿中的播放位置；从中段开始时，前面的内容视为跳过。\n"
@@ -11947,7 +11923,11 @@ class ScriptDeskPanel(QWidget):
         self.cancel_render_button.setVisible(False)
         self.cancel_render_button.clicked.connect(lambda: self._cancel.set())
         render_row.addWidget(self.cancel_render_button)
-        outer.addLayout(render_row)
+        render_controls = QWidget()
+        render_controls.setLayout(render_row)
+        render_row.setContentsMargins(0,0,0,0)
+        outer.addWidget(render_controls)
+        desk.setup_script(self, edit_controls, columns, left, right, render_controls, outer)
 
         self.status_label = QLabel("")
         self.status_label.setWordWrap(True)
@@ -12055,6 +12035,9 @@ class ScriptDeskPanel(QWidget):
 
     def _update_timing_label(self) -> None:
         fmt = self._format_script_time
+        if hasattr(self, "presentation_progress"):
+            self.presentation_progress.setValue(int(100*self._timeline_position/self._timeline_total)
+                if self._timeline_total and self._timeline_complete else 0)
         if not self._timeline_complete:
             self.timing_label.setText(
                 f"总时长待定（音频未齐）\n已缓存 {fmt(sum(l.seconds for l in self.document.lines if l.rendered))} · 剩余 --:--"
@@ -12077,6 +12060,8 @@ class ScriptDeskPanel(QWidget):
         paragraph = self._current_paragraph()
         lines = paragraph.lines if paragraph else []
         keep = self.line_table.currentRow()
+        if any(line.error for line in lines) and self.line_table.columnWidth(2) < 300:
+            self.line_table.setColumnWidth(2, 330)
         self.line_table.setRowCount(len(lines))
         for row, line in enumerate(lines):
             self.line_table.setItem(row, 0, QTableWidgetItem(str(row + 1)))
@@ -12095,6 +12080,7 @@ class ScriptDeskPanel(QWidget):
 
     def _on_paragraph_selected(self) -> None:
         self._refresh_lines()
+        desk.script_view(self)
         if self.line_table.rowCount():
             self.line_table.selectRow(0)
 
@@ -12586,6 +12572,7 @@ class ScriptDeskPanel(QWidget):
         try:
             self._write_script({
                 "text": self.source_edit.toPlainText(),
+                "original_zh": self._chinese_backup,
                 "language": str(self.language_combo.currentData() or ""),
             })
         except OSError as exc:
@@ -12650,6 +12637,8 @@ class ScriptDeskPanel(QWidget):
         if not text.strip():
             return
         self.source_edit.setPlainText(text)
+        self._chinese_backup = str(data.get("original_zh", "") or "")
+        self.undo_translate_button.setEnabled(bool(self._chinese_backup))
         self.language_combo.setCurrentIndex(max(0, self.language_combo.findData(str(data.get("language", "") or ""))))
         try:
             self._split_clicked()
@@ -12741,6 +12730,7 @@ class ScriptDeskPanel(QWidget):
         self.language_combo.setCurrentIndex(max(0, self.language_combo.findData("zh")))
         self._chinese_backup = ""
         self.undo_translate_button.setEnabled(False)
+        self._save_script()
         self._set_status("已恢复中文讲稿", TEXT_DIM)
 
     # --------------------------------------------------------------- 渲染
@@ -13056,7 +13046,7 @@ class ScriptDeskPanel(QWidget):
 
     def _set_status(self, message: str, color: str) -> None:
         self.status_label.setText(message)
-        self.status_label.setStyleSheet(f"color: {color};")
+        desk_style(self.status_label, f"color: {color};")
 
     def shutdown(self) -> None:
         """主窗口关闭时调用：停掉渲染线程和光标定时器。"""
@@ -13111,7 +13101,7 @@ class RehearsalDialog(QDialog):
         self.result_list.setHorizontalHeaderLabels(["中文", "英文"])
         self.result_list.setWordWrap(True)
         self.result_list.setTextElideMode(Qt.ElideNone)
-        self.result_list.setStyleSheet("QTableWidget::item:selected { background: #243552; color: #e8eaf0; }")
+        desk_style(self.result_list, "QTableWidget::item:selected { background: #243552; color: #e8eaf0; }")
         self.result_list.setEditTriggers(QTableWidget.NoEditTriggers)
         self._row_timer = QTimer(self)
         self._row_timer.setSingleShot(True)
@@ -13130,7 +13120,7 @@ class RehearsalDialog(QDialog):
             label.setWordWrap(True)
             label.setTextFormat(Qt.RichText)
             layout.addWidget(label)
-        self.subtitle_en.setStyleSheet(f"color: {TEXT_MAIN}; font-size: 18px;")
+        desk_style(self.subtitle_en, f"color: {TEXT_MAIN}; font-size: 18px;")
 
         self.progress_label = QLabel("")
         layout.addWidget(self.progress_label)
@@ -13143,7 +13133,7 @@ class RehearsalDialog(QDialog):
         self.play_language_combo.currentIndexChanged.connect(self._on_play_language_changed)
         play_options.addWidget(self.play_language_combo)
         self.play_language_note = QLabel("英文需要先完成整段翻译")
-        self.play_language_note.setStyleSheet(f"color: {TEXT_DIM};")
+        desk_style(self.play_language_note, f"color: {TEXT_DIM};")
         play_options.addWidget(self.play_language_note)
         play_options.addStretch(1)
         layout.addLayout(play_options)
@@ -13163,7 +13153,7 @@ class RehearsalDialog(QDialog):
         self.stop_button.clicked.connect(self._stop)
         buttons.addWidget(self.stop_button)
         self.to_meeting_check = QCheckBox("同时输出到会议（默认仅本机练习）")
-        buttons.addWidget(self.to_meeting_check)
+        layout.addWidget(self.to_meeting_check)
         buttons.addStretch(1)
         export_button = QPushButton("导出双语 TXT")
         export_button.clicked.connect(self._export)
@@ -13215,7 +13205,7 @@ class RehearsalDialog(QDialog):
             label.setTextFormat(Qt.RichText)
             label.setMargin(8)
             label.setAttribute(Qt.WA_TransparentForMouseEvents)
-            label.setStyleSheet(f"color: {TEXT_MAIN}; background: transparent; font-size: 14px;")
+            desk_style(label, f"color: {TEXT_MAIN}; background: transparent; font-size: 14px;")
             self.result_list.setCellWidget(row, 1, label)
         self._resize_rows()
 
@@ -13468,10 +13458,11 @@ def run_app() -> int:
     app.setWindowIcon(app_icon())
     if "--smoke-test" in sys.argv:
         from PySide6.QtGui import QFontDatabase
-        for font in ("msyh.ttc", "segoeui.ttf"):
+        for font in ("msyh.ttc", "msyhbd.ttc", "segoeui.ttf", "seguisym.ttf"):
             QFontDatabase.addApplicationFont(str(Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / font))
         with tempfile.TemporaryDirectory(prefix="defense-smoke-") as folder:
             window = DefenseWindow(DefenseSettings(Path(folder)))
+            window.resize(1440, 900)
             window.show()
             app.processEvents()
             if "--smoke-output" in sys.argv:

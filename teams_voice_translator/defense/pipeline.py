@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import shutil
+import os
+from .archive import Journal, MARK
 import queue
 import threading
 import time
@@ -152,6 +155,13 @@ class DefenseEngine:
         self._resume_listening_after_direct = False
 
         self.archive_folder = None
+        self.journal = Journal()
+        self._last_teacher_text = 0.0
+        self._disk_checked = 0.0
+        self._disk_warning = ""
+        self._recording_note = ""
+        self._last_warning = ""
+        self._needs_repair = False
         self.recorder: DualTrackRecorder | None = None
         self.mic_recorder: WavRecorder | None = None
         self._recording_devices = None
@@ -1557,6 +1567,12 @@ class DefenseEngine:
             self.client = None
             self.translator = None
             raise
+        # Start recording before waiting for the remote ASR handshake.
+        if bool(self.settings.get("auto_record", True)):
+            try:
+                self._start_recording()
+            except Exception as exc:
+                self.callbacks.on_error(f"录音启动失败（不影响翻译）：{exc}")
         # Committee listening: explicit loopback device wins; otherwise fall back
         # to the system default output so 微信/Teams 对方声音默认就能被听见。
         loopback_device = self.settings.shared.get("loopback_device")
@@ -1567,13 +1583,13 @@ class DefenseEngine:
         except Exception as exc:
             self.callbacks.on_error(f"评委声音监听启动失败（不影响翻译发声）：{exc}")
         self._session_active = True
-        self._start_ambience_bed()
-        self._set_state(STATE_STANDBY)
-        if bool(self.settings.get("auto_record", True)):
+        if self._recording_devices and self._recording_devices != self._selected_recording_devices() and self.settings.get("auto_record", True):
             try:
                 self._start_recording()
             except Exception as exc:
-                self.callbacks.on_error(f"录音启动失败（不影响翻译）：{exc}")
+                self.callbacks.on_error(f"更新录音设备失败：{exc}")
+        self._start_ambience_bed()
+        self._set_state(STATE_STANDBY)
         self.callbacks.on_status("答辩通道已就绪：请选择「原声」或「翻译」；未勾选持续监听时需按住说话")
 
     def _do_stop_defense(self, *, keep_recording: bool = False) -> None:
@@ -1805,8 +1821,22 @@ class DefenseEngine:
         base.mkdir(parents=True, exist_ok=True)
         return base
 
+    def _resolve_recording_endpoint(self):
+        name = self.settings.shared.get("loopback_device_name", "")
+        if not name:
+            return
+        try:
+            old = self.settings.shared.get("loopback_device")
+            selected = choose_committee_loopback(list_loopback_devices(), old, str(name))
+            if selected and selected.index != old and selected.name.casefold().replace("[loopback]", "").strip() == str(name).casefold().replace("[loopback]", "").strip():
+                self.settings.shared.update({"loopback_device": selected.index, "loopback_device_name": selected.name})
+                self.callbacks.on_status(f"录音设备编号已更新：{selected.name}")
+        except Exception as exc:
+            self.callbacks.on_error(f"录音设备检查失败：{exc}")
+
     def _start_recording(self) -> None:
         # A saved directory is not evidence that a recorder is still running.
+        self._resolve_recording_endpoint()
         devices = self._selected_recording_devices()
         if (self._recording_devices == devices
                 and self.recorder is not None and self.recorder.running.is_set()
@@ -1828,16 +1858,25 @@ class DefenseEngine:
         audio_dir = self.archive_folder / "录音"
         loopback_device = self.settings.shared.get("loopback_device")
         self._recording_error = ""
+        self._disk_warning = ""
+        self._disk_checked = 0
+        self._last_teacher_text = 0.0
+        self._last_warning = ""
+        self._recording_note = ""
         try:
             if loopback_device is not None:
                 candidate = DualTrackRecorder()
+                candidate.system_capture.expected_name = str(self.settings.shared.get("loopback_device_name", "") or "")
                 candidate.start(
                     self.settings.shared.get("input_device"),
                     int(loopback_device), audio_dir, sample_rate=16000,
                 )
                 self.recorder = candidate
+                if candidate.startup_warning:
+                    self.callbacks.on_error(candidate.startup_warning)
             else:
                 candidate = WavRecorder()
+                candidate.part_seconds = 300
                 candidate.start(
                     self.settings.shared.get("input_device"),
                     audio_dir / f"我的麦克风_{recording_stamp()}.wav", 16000,
@@ -1848,10 +1887,19 @@ class DefenseEngine:
             self._recording_error = f"录音启动失败：{exc}"
             raise
         self._recording_devices = self._selected_recording_devices()
+        if self.recorder:
+            stamp = candidate.paths["system"].stem.removeprefix("teacher_system_")
+            self.journal.add(self.archive_folder, "start", stamp=stamp,
+                             started=time.time()-(time.monotonic()-candidate.started_at))
+        try:
+            (self.archive_folder / MARK).write_text(str(os.getpid()), encoding="ascii")
+        except OSError as exc:
+            self.journal.error = f"录音恢复标记写入失败：{exc}"
         self.callbacks.on_status(f"本场记录目录：{self.archive_folder}")
 
     def _stop_recording(self) -> None:
         errors = []
+        had_recorder = bool(self.recorder or self.mic_recorder)
         for name in ("recorder", "mic_recorder"):
             recorder = getattr(self, name)
             setattr(self, name, None)
@@ -1866,6 +1914,24 @@ class DefenseEngine:
                     self._recorded_teacher_seconds += (
                         recorder.system_sink.frames_written / recorder.system_sink.sample_rate
                     )
+                    sink = recorder.system_sink
+                    notes = [recorder.startup_warning] if recorder.startup_warning else []
+                    for label, track in (("评委", sink), ("麦克风", recorder.microphone)):
+                        saved = track.frames_written / track.sample_rate
+                        notes.append(f"{label} {saved:.1f} 秒" + ("（未检测到有效电平）" if not track.signal_frames else ""))
+                    if sink.gap_frames:
+                        notes.append(f"回环中断或空闲 {sink.gap_frames / sink.sample_rate:.1f} 秒，已补静音")
+                    self._recording_note = " · ".join(notes)
+                else:
+                    self._recording_note = "仅麦克风，未录评委"
+        if had_recorder and self.archive_folder:
+            self.journal.add(self.archive_folder, "stop", message=self._recording_note + " ".join(errors))
+            self._needs_repair |= bool(errors)
+            if not self._needs_repair:
+                try:
+                    (self.archive_folder / MARK).unlink(missing_ok=True)
+                except OSError as exc:
+                    errors.append(str(exc))
         self._recording_devices = None
         if errors:
             self._recording_error = "；".join(errors)
@@ -1885,7 +1951,46 @@ class DefenseEngine:
                 self._start_recording()
         self._submit(action, "切换录音")
 
+    def restart_recording(self):
+        def action():
+            if not self._session_active or not self.settings.get("auto_record", True):
+                self.callbacks.on_status("请先开始答辩并勾选自动录音")
+                return
+            try:
+                self._stop_recording()
+            except Exception as exc:
+                self.callbacks.on_error(f"上一段有异常，保留原文件：{exc}")
+            self._start_recording()
+        self._submit(action, "重连录音")
+
     def recording_status(self) -> tuple[str, str]:
+        state, message = self._track_status()
+        if state != "error" and self.journal.error:
+            return "error", self.journal.error
+        if self.recorder and state != "error":
+            if self._disk_warning:
+                return "error", self._disk_warning
+        return state, message
+
+    def check_recording(self):
+        """Run disk checks and write status transitions off the audio callback."""
+        if not self.archive_folder or not (self.recorder or self.mic_recorder):
+            return
+        now = time.monotonic()
+        if now - self._disk_checked > 10:
+            self._disk_checked = now
+            try:
+                free = shutil.disk_usage(self.archive_folder).free
+                self._disk_warning = f"录音磁盘空间不足，仅剩 {free//1048576} MB" if free < 512*1048576 else ""
+            except OSError as exc:
+                self._disk_warning = f"无法检查录音目录：{exc}"
+        state, message = self.recording_status()
+        key = message.split(" · ")[0] if state in ("error", "waiting") else ""
+        if key != self._last_warning:
+            self._last_warning = key
+            self.journal.add(self.archive_folder, "warning", message=message if key else "音轨已恢复")
+
+    def _track_status(self) -> tuple[str, str]:
         """UI snapshot based on actual WAV writes, never the checkbox alone."""
         if self._recording_error:
             return "error", self._recording_error
@@ -1894,13 +1999,28 @@ class DefenseEngine:
             sink = recorder.system_sink
             seconds = self._recorded_teacher_seconds + sink.frames_written / sink.sample_rate
             clock = f"{int(seconds) // 60:02d}:{int(seconds) % 60:02d}"
+            if recorder.startup_warning:
+                return "error", recorder.startup_warning
             for track in (sink, recorder.microphone):
                 if track.error:
                     return "error", track.error
                 if not track.running.is_set():
                     return "error", "录音写入已停止，请重新开启录音"
-            if not sink.last_audio_at or time.monotonic() - sink.last_audio_at > 15:
+            now = time.monotonic()
+            for label, track in (("评委", sink), ("麦克风", recorder.microphone)):
+                if track.last_audio_at and now-track.last_audio_at < 2 and now-(track.last_write_at or track.started_at) > 5:
+                    return "error", f"{label}写盘停滞 · 已保存 {clock}，请检查磁盘"
+            if self._last_teacher_text and now-self._last_teacher_text < 6 and now-(sink.last_signal_at or sink.started_at) > 8:
+                return "error", f"识别有评委发言，录音未检测到信号 · 已保存 {clock}"
+            if not sink.last_audio_at or now - sink.last_audio_at > 15:
                 return "waiting", f"老师录音等待声音 · 已保存 {clock}（请确认评委播放设备）"
+            mic = recorder.microphone
+            if now-(mic.last_audio_at or mic.started_at) > 15:
+                return "waiting", f"麦克风无数据 · 评委已保存 {clock}"
+            if not sink.frames_written or not sink.last_signal_at or now-sink.last_signal_at > 20:
+                return "waiting", f"评委音轨静音或音量过低 · 已保存 {clock}，请确认设备"
+            if now-(mic.last_signal_at or mic.started_at) > 30:
+                return "waiting", f"麦克风静音或音量过低 · 评委已保存 {clock}"
             return "recording", f"老师录音中 · 已保存 {clock} · 麦克风分轨保存"
         if self.mic_recorder is not None:
             if self.mic_recorder.error:
@@ -1908,7 +2028,7 @@ class DefenseEngine:
             return "error", "仅录麦克风，未录老师声音：请设置评委声音回环"
         if self._session_active and bool(self.settings.get("auto_record", True)):
             return "error", "录音未启动：请重新开启录音并检查设备"
-        return "idle", "录音未开启" if not self.archive_folder else "录音已停止 · 文件保存在本场记录目录"
+        return "idle", "录音未开启" if not self.archive_folder else ("最近一段 · " + self._recording_note if self._recording_note else "录音已停止 · 文件保存在本场记录目录")
 
     def _save_transcripts(self) -> None:
         if self.archive_folder is None:
@@ -2345,6 +2465,9 @@ class DefenseEngine:
             seg_id = self._next_segment_id
             self._next_segment_id += 1
             self._segments[seg_id] = SegmentRecord(seg_id=seg_id, role=role, source=source)
+            if role == "committee":
+                self._last_teacher_text = time.monotonic()
+            self.journal.segment(self.archive_folder, self._segments[seg_id])
         return seg_id
 
     def _store_segment(self, seg_id: int, translation: str, *, latency_ms: int) -> None:
@@ -2353,6 +2476,7 @@ class DefenseEngine:
             if record is not None:
                 record.translation = translation
                 record.latency_ms = latency_ms
+                self.journal.segment(self.archive_folder, record)
 
     def _my_worker(self) -> None:
         while not self._closed:
